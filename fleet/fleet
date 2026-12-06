@@ -552,7 +552,11 @@ def show_in_app(config, closing=None):
             away = machines_away() if away is None else away
             if away is None or any(name.startswith(machine.lower() + "-") for machine in away):
                 continue  # its worker's machine is away
-        if name not in wanted or worker_labels(address).get("herdr.space") != wanted[name][1]:
+        labels = worker_labels(address)
+        # An explicit layout adoption moves only the viewer, not the worker's parent.
+        override = labels.get("fleet.layout-space")
+        if (name not in wanted or labels.get("herdr.space") !=
+                (override or wanted[name][1])):
             hc(["kill", address], check=False)
             hc(["rm", address], check=False)
             del shown[name]
@@ -1749,6 +1753,8 @@ def main():
     mode = sync.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="preview only (default)")
     mode.add_argument("--apply", action="store_true", help="write the shared app layout")
+    sync.add_argument("--adopt-viewers", action="store_true",
+                      help="include uniquely matched Fleet viewer tabs from other app spaces")
     watch = layout_sub.add_parser("watch", help="automatically sync both ways")
     watch.add_argument("--workspace", required=True)
     watch.add_argument("--once", action="store_true", help="inspect without writing")
@@ -1900,7 +1906,7 @@ def regroup_tabs(space, groups, geometry=None):
     return dict(space, tabs=tabs + untouched)
 
 
-def layout_snapshot(name):
+def layout_snapshot(name, adopt=False):
     try:
         doc = layout_rpc("doc.get", name="herdr-app")
         value = doc["value"]
@@ -1928,6 +1934,38 @@ def layout_snapshot(name):
                 source = fleet_view(live.get("argv") or []) if labels.get("fleet") == "view" else address
                 if source:
                     app_views.setdefault(source, []).append(address)
+        adopted = {}
+
+        def match(source, pane):
+            local = app_views.get(source, [])
+            if len(local) == 1 and not adopt:
+                return local[0]
+            elsewhere = []
+            if not local or adopt:
+                for other in value["spaces"]:
+                    if other["id"] == space["id"]:
+                        continue
+                    for tab in other["tabs"]:
+                        leaves = layout_leaves(tab["root"])
+                        for leaf in leaves:
+                            address = leaf.get("content", {}).get("terminal")
+                            if not address or "/" in address:
+                                continue
+                            live = layout_json(["hc", "get", address])
+                            labels = live.get("labels") or {}
+                            if (live["state"] == "live" and labels.get("fleet") == "view" and
+                                    labels.get("herdr.space") == other["id"] and
+                                    fleet_view(live.get("argv") or []) == source):
+                                elsewhere.append((address, other["id"], tab, len(leaves)))
+            if len(local) == 1 and not elsewhere:
+                return local[0]
+            if not local and len(elsewhere) == 1:
+                address, sid, tab, count = elsewhere[0]
+                if adopt and count == 1 and not tab.get("floating"):
+                    adopted[address] = (sid, tab)
+                    return address
+                raise ValueError("Fleet viewer %s for pane %s is in another app space; review sync --adopt-viewers --dry-run (only standalone viewer tabs can move)" % (address, pane))
+            raise ValueError("could not uniquely map Fleet pane %s to an app terminal" % pane)
         groups, pane_ids, tab_ids = [], {}, []
         for tab in sorted(tabs, key=lambda t: t["number"]):
             members = []
@@ -1938,9 +1976,9 @@ def layout_snapshot(name):
                 sources = {source for p in info["foreground_processes"] if (source := fleet_view(p["argv"]))}
                 if not sources:  # not a Fleet pane
                     continue
-                if len(sources) != 1 or len(app_views.get(next(iter(sources)), [])) != 1:
+                if len(sources) != 1:
                     raise ValueError("could not uniquely map Fleet pane %s to an app terminal" % pane["pane_id"])
-                members.extend(app_views[next(iter(sources))])
+                members.append(match(next(iter(sources)), pane["pane_id"]))
                 pane_ids[members[-1]] = pane["pane_id"]
             if members:
                 groups.append((tab["label"], members))
@@ -1948,7 +1986,7 @@ def layout_snapshot(name):
         addresses = [address for _, members in groups for address in members]
         if not addresses or len(set(addresses)) != len(addresses):
             raise ValueError("no unique Fleet pane layout found")
-        return doc, space, groups, pane_ids, tab_ids, wid, len(panes) == len(addresses)
+        return doc, space, groups, pane_ids, tab_ids, wid, len(panes) == len(addresses), adopted
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, IndexError) as error:
         raise ValueError(str(error)) from error
 
@@ -1960,34 +1998,46 @@ def cmd_layout(config, args):
                 raise ValueError("choose only one of --once and --seed-tui")
             layout_watch(args.workspace, args.once, args.seed_tui)
             return
-        doc, space, groups, _, geometry, *_ = layout_state(args.workspace)
-        target = regroup_tabs(space, groups, geometry)
+        doc, space, groups, _, geometry, _, _, adopted = layout_state(args.workspace, args.adopt_viewers)
+        transfers = [(sid, tab) for sid, tab in adopted.values()]
+        target = regroup_tabs(dict(space, tabs=space["tabs"] + [tab for _, tab in transfers]), groups, geometry)
         print("%s — %s" % (args.workspace, "apply" if args.apply else "dry-run"))
         for (title, members), tree in zip(groups, geometry):
             print("  %s: %s" % (title, ", ".join(members)))
             if not isinstance(tree, str):
                 print("    %s" % (tree,))
+        for address, (sid, _) in adopted.items():
+            print("  adopt viewer %s from %s; keep worker parent" % (address, sid))
         if target == space:
             print("Already in sync.")
         elif args.apply:
-            write_app_layout(doc, target)
+            write_app_layout(doc, target, transfers)
+            for address in adopted:
+                layout_json(["hc", "label", address, "herdr.space=" + space["id"],
+                             "fleet.layout-space=" + space["id"], "--json"])
+                labels = layout_json(["hc", "get", address])["labels"]
+                if any(labels.get(key) != space["id"] for key in ("herdr.space", "fleet.layout-space")):
+                    raise ValueError("viewer %s placement label did not persist" % address)
             print("Shared app layout updated and verified; no terminals restarted.")
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, IndexError) as error:
         die("layout sync: %s" % error)
 
 
-def layout_state(name):
-    doc, space, groups, pane_ids, tab_ids, wid, complete = layout_snapshot(name)
+def layout_state(name, adopt=False):
+    doc, space, groups, pane_ids, tab_ids, wid, complete, adopted = layout_snapshot(name, adopt)
     layouts = layout_json(["herdr", "api", "snapshot"])["result"]["snapshot"]["layouts"]
     by_tab = {layout["tab_id"]: layout for layout in layouts}
     geometry = [tui_geometry(by_tab[tab_id], {pane: addr for addr, pane in pane_ids.items() if addr in members})
                 for tab_id, (_, members) in zip(tab_ids, groups)]
-    return doc, space, groups, pane_ids, geometry, wid, complete
+    return doc, space, groups, pane_ids, geometry, wid, complete, adopted
 
 
-def write_app_layout(doc, target):
+def write_app_layout(doc, target, transfers=()):
     value = doc["value"]
-    updated = dict(value, spaces=[target if s["id"] == target["id"] else s for s in value["spaces"]])
+    removed = {(sid, tab["id"]) for sid, tab in transfers}
+    updated = dict(value, spaces=[target if s["id"] == target["id"] else
+                                  dict(s, tabs=[t for t in s["tabs"] if (s["id"], t["id"]) not in removed])
+                                  if any(sid == s["id"] for sid, _ in removed) else s for s in value["spaces"]])
     layout_rpc("doc.set", name="herdr-app", version=doc["version"], value=updated)
     if layout_rpc("doc.get", name="herdr-app")["value"] != updated:
         raise ValueError("the shared document changed after the write; inspect both layouts")
@@ -2057,7 +2107,7 @@ def apply_tui_layout(wid, pane_ids, desired, guard=lambda: None, herdr=("herdr",
 
 
 def watch_snapshot(name):
-    doc, space, groups, pane_ids, geometry, wid, complete = layout_state(name)
+    doc, space, groups, pane_ids, geometry, wid, complete, _ = layout_state(name)
     if not complete:
         raise ValueError("TUI workspace contains non-Fleet panes")
     addresses = [node["content"]["terminal"] for tab in space["tabs"] for node in layout_leaves(tab["root"])]
@@ -2130,6 +2180,10 @@ def layout_watch_loop(name, once, path, seed_tui):
                     continue
                 if choice == "TUI to app":
                     write_app_layout(fresh[2], regroup_tabs(fresh[3], fresh[4], fresh[6]))
+                    # A subsequent TUI edit, including an immediate undo, is relative to
+                    # the layout we just wrote and read back, not the previous baseline.
+                    save(tui)
+                    baseline = tui
                 else:
                     # Persist a conflict boundary before the non-atomic series of TUI moves.
                     save(None)

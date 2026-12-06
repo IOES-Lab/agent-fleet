@@ -121,9 +121,11 @@ fleet layout watch --workspace www-posim --once
 
 ## 검증과 보안 범위
 
+TUI에서 기존 Fleet pane을 다른 워크스페이스로 옮기면 앱 viewer는 원래 공간에 남을 수 있다. 이때 `fleet layout sync --workspace www-posim --adopt-viewers --dry-run`으로 이동 대상을 확인하고, TUI 배치를 유지하려면 `--dry-run` 대신 `--apply`를 사용한다. 일대일로 식별된 단독 viewer 탭만 옮기며 워커의 부모나 실행 위치는 바꾸지 않는다. 평소에는 새 워커에 `fleet spawn --workspace www-posim`을 사용한다.
+
 ```sh
 python3 -m unittest discover -s fleet -p 'test_*.py'
 fleet --help
 ```
 
-배포물에는 예제와 검증 코드만 포함한다. 개인 설정 원본, 키, 토큰, SSH/Tailscale 장비 목록, 세션 ID, 기존 대화, 로그와 백업은 포함하지 않는다. 본인 장비의 인증 및 iPhone 접근은 위 절차로 별도 검증한다. 비공개 GitHub 저장소에 접근하려면 연구실 관리자에게 권한을 요청한다.
+배포물에는 Fleet 소스, 예제와 검증 코드만 포함한다. 개인 설정 원본, 키, 토큰, SSH/Tailscale 장비 목록, 세션 ID, 기존 대화, 로그와 백업은 포함하지 않는다. 본인 장비의 인증 및 iPhone 접근은 위 절차로 별도 검증한다. 이 가이드는 공개되어 있지만 비공개 프로젝트나 연구실 장비에 대한 접근 권한은 별도로 받아야 한다.

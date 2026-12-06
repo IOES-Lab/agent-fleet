@@ -112,3 +112,32 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(fleet.layout_choice('a', 'b', 'a'), 'app to TUI')
         self.assertEqual(fleet.layout_choice('a', 'b', 'b'), 'TUI to app')
         self.assertEqual(fleet.layout_choice('a', 'b', 'c'), 'conflict')
+
+    def test_watcher_does_not_replay_app_state_over_an_immediate_tui_undo(self):
+        from tempfile import TemporaryDirectory
+        first = ('new', 'old', {}, {}, [], {}, [], 'w1')
+        undo = ('old', 'new', {}, {}, [], {}, [], 'w1')
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'baseline.json'
+            path.write_text(json.dumps('old'))
+            with patch.object(fleet, 'watch_snapshot', side_effect=[first] * 3 + [undo] * 3 + [KeyboardInterrupt]), \
+                    patch.object(fleet, 'regroup_tabs'), patch.object(fleet, 'write_app_layout') as write, \
+                    patch.object(fleet, 'apply_tui_layout') as reverse, patch.object(fleet.time, 'sleep'):
+                with self.assertRaises(KeyboardInterrupt):
+                    fleet.layout_watch_loop('test', False, str(path), False)
+            self.assertEqual(write.call_count, 2)
+            reverse.assert_not_called()
+            self.assertEqual(json.loads(path.read_text()), 'old')
+
+    def test_transfer_removes_only_the_adopted_tab(self):
+        viewer = self.tab('viewer', 't2')
+        keeper = self.tab('keeper', 't1')
+        source = dict(id='source', tabs=[keeper, viewer])
+        unrelated = dict(id='unrelated', tabs=[self.tab('other', 't3')])
+        target = dict(id='target', tabs=[viewer])
+        initial = dict(version=7, value=dict(spaces=[source, unrelated, dict(id='target', tabs=[])]))
+        expected = dict(spaces=[dict(id='source', tabs=[keeper]), unrelated, target])
+        with patch.object(fleet, 'layout_rpc', side_effect=[{}, dict(value=expected)]) as rpc:
+            fleet.write_app_layout(initial, target, [('source', viewer)])
+        rpc.assert_any_call('doc.set', name='herdr-app', version=7, value=expected)
+        self.assertEqual(source['tabs'], [keeper, viewer])
