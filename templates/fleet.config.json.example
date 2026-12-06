@@ -1,0 +1,8 @@
+{
+  "orchestrator": {"mode": "terminal"},
+  "dashboard": {"url": "http://127.0.0.1:9119", "served_by": "dashboard"},
+  "machines": {
+    "local": {"codex": ["codex", "--no-daemon"], "claude": ["claude"]},
+    "lab-worker": {"codex": ["codex", "--no-daemon"], "claude": ["claude"]}
+  }
+}

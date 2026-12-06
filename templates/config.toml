@@ -1,0 +1,4 @@
+# Observed portable setting from the cloud pilot. bootstrap.py installs the
+# marketplace and plugin. Each machine manages its own source/cache paths.
+[plugins."pstack@pstack-claude"]
+enabled = true

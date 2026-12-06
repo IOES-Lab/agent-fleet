@@ -1,0 +1,2161 @@
+#!/usr/bin/python3
+"""fleet: run coding-agent workers on the tailnet machines as sub-agents of the orchestrator.
+
+Everything goes through herdr-core (`hc`), so each worker is a real Herdr agent: it shows in the
+agents list of the Herdr app on every device (desktop and phone), with its own status, and a
+person can open it there to answer its approvals and questions.
+
+The orchestrator is Hermes running in the hc terminal named "hermes" on this machine. Workers are
+started as its children wherever this command runs from (Hermes's tools run in a Hermes backend,
+not in that terminal, so the link is made here, by name).
+
+Herdr (`herdr`, the terminal workspace manager the user works in on this machine) is fed as well:
+the orchestrator and every worker get a tab there that runs `fleet view`, which Herdr lists as an
+agent. `fleet workspace <name>` opens another Herdr workspace with a Hermes of its own (`fleet
+hermes` in its first tab); workers that Hermes starts are its sub-agents and get their tabs in that
+workspace. The Herdr app shows the same: each Herdr workspace has a space there (hc label
+herdr.space), holding the workspace's Hermes and a viewer per worker. `fleet hermes` and `fleet here
+<agent>`, typed in a Herdr pane, start the program in a herdr-core terminal of that space and turn
+the pane into its window, so that Herdr and the app both list it. `fleet pane`, called from the
+shell's startup file, does that for the pane's shell itself: then every Herdr tab is in the app, and
+an agent started in it by its plain name is reported to Herdr from herdr-core's status.
+
+The orchestrator terminal runs in one of two modes (orchestrator.mode):
+
+  shared    the Hermes TUI attached to the Hermes dashboard's backend, the one the Hermex phone app
+            talks to. The terminal and Hermex are then two views of one conversation: either can
+            send, both see every turn. Needs the dashboard to accept a token (`fleet hermex on`).
+            With dashboard.served_by = "gateway" that address is served by the Hermes gateway itself
+            (its Webapp listener) instead of a standalone dashboard: the same token and
+            conversations, plus the gateway's durable admission. fleet runs no service there then.
+  terminal  the classic Hermes CLI. Only this terminal can send to its conversation.
+
+Settings: ~/.config/fleet/config.json (FLEET_CONFIG names another file)
+"""
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import plistlib
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+HOME = os.path.expanduser("~")
+CONFIG_PATH = os.environ.get("FLEET_CONFIG") or os.path.join(HOME, ".config", "fleet", "config.json")
+LOCAL_NAMES = ("local",)
+NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+DEFAULT_AGENTS = {"claude": ["claude"], "codex": ["codex", "--no-daemon"], "hermes": ["hermes"]}
+TOKEN_KEY = "HERMES_DASHBOARD_SESSION_TOKEN"
+DEFAULTS = {
+    "orchestrator": {
+        "terminal": "hermes",
+        "cwd": os.path.join(HOME, "orchestrator"),
+        "session": "orchestrator",
+        "mode": "terminal",
+        "command": ["hermes", "chat", "--cli", "--continue", "{session}", "--create-if-missing"],
+    },
+    "dashboard": {
+        "url": "http://127.0.0.1:9119",
+        "token_file": os.path.join(HOME, ".hermes", "dashboard-session-token"),
+        "label": "ai.fleet.hermes-dashboard",
+        "args": ["dashboard", "--no-open"],
+        "hermes_home": os.path.join(HOME, ".hermes"),
+        "lock_dir": "",  # only for a Hermes that keeps its machine locks somewhere else
+        # Who serves `url`: "dashboard" = the standalone `hermes dashboard` fleet runs as the service
+        # `label`; "gateway" = the Hermes gateway itself (webapp.* in Hermes's config.yaml puts its
+        # listener on this address). fleet never starts or stops anything there in that case.
+        "served_by": "dashboard",
+    },
+    "machines": {},
+}
+
+
+def die(message, code=1):
+    print("fleet: " + message, file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config():
+    config = json.loads(json.dumps(DEFAULTS))
+    try:
+        with open(CONFIG_PATH) as handle:
+            saved = json.load(handle)
+    except FileNotFoundError:
+        return config
+    except ValueError as error:
+        die("%s is not valid JSON: %s" % (CONFIG_PATH, error))
+    config["orchestrator"].update(saved.get("orchestrator") or {})
+    config["dashboard"].update(saved.get("dashboard") or {})
+    config["machines"].update(saved.get("machines") or {})
+    if saved.get("workspaces"):  # Herdr workspaces with a Hermes of their own: label -> {"cwd": folder}
+        config["workspaces"] = dict(saved["workspaces"])
+    return config
+
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH + ".tmp", "w") as handle:
+        json.dump(config, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    os.replace(CONFIG_PATH + ".tmp", CONFIG_PATH)
+
+
+def hc(args, env=None, timeout=200, check=True):
+    """Run hc; returns (exit code, stdout, stderr)."""
+    full = dict(os.environ)
+    full.setdefault("PATH", "/usr/bin:/bin")
+    if os.path.join(HOME, ".local", "bin") not in full["PATH"].split(":"):
+        full["PATH"] = os.path.join(HOME, ".local", "bin") + ":" + full["PATH"]
+    for name in ("HC_TERMINAL_ID", "HC_SCOPE"):
+        full.pop(name, None)  # the caller's own terminal is never the parent: the orchestrator is
+    full.update(env or {})
+    try:
+        done = subprocess.run(["hc"] + args, env=full, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        die("hc (herdr-core) is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        die("hc %s did not answer within %ss" % (args[0], timeout))
+    if check and done.returncode != 0:
+        die(hc_error(done.stderr or done.stdout), done.returncode)
+    return done.returncode, done.stdout, done.stderr
+
+
+def hc_error(text):
+    try:
+        error = json.loads(text)["error"]
+        return "%s (%s)%s" % (error.get("message"), error.get("kind"),
+                               ": " + error["hint"] if error.get("hint") else "")
+    except (ValueError, KeyError, TypeError):
+        return text.strip() or "hc failed"
+
+
+def hc_json(args, **kwargs):
+    # Right after the subcommand: anything after a "--" belongs to the program being started.
+    code, out, err = hc([args[0], "--json"] + args[1:], **kwargs)
+    try:
+        return json.loads(out)
+    except ValueError:
+        die("unexpected answer from hc %s: %s" % (args[0], (out or err).strip()[:300]))
+
+
+def orchestrator(config, required=True):
+    """The orchestrator terminal's record, or None."""
+    name = config["orchestrator"]["terminal"]
+    code, out, err = hc(["get", name, "--json"], check=False)
+    if code != 0:
+        if required:
+            die('the orchestrator terminal "%s" is not running. Start it with: fleet up' % name, 3)
+        return None
+    record = json.loads(out)
+    if record.get("state") != "live":
+        if required:
+            die('the orchestrator terminal "%s" has ended. Start it with: fleet up' % name, 3)
+        return None
+    return record
+
+
+def as_orchestrator(config):
+    """Environment that makes hc treat the caller as the orchestrator terminal."""
+    return {"HC_TERMINAL_ID": orchestrator(config)["address"]}
+
+
+def terminals():
+    return hc_json(["ls"]).get("terminals", [])
+
+
+def workers(config, strict=False):
+    """Live terminals started through fleet, newest machine order as hc lists them. With strict, None
+    when herdr-core did not answer: not knowing the workers is not the same as there being none."""
+    code, out, err = hc(["ls", "--json", "--label", "fleet=worker"], check=False)
+    try:
+        listed = json.loads(out).get("terminals", []) if code == 0 else None
+    except ValueError:
+        listed = None
+    if listed is None:
+        if strict:
+            return None
+        listed = []
+    seen = {item["address"] for item in listed}
+    boss = orchestrator(config, required=False)
+    if boss:  # also anything Hermes started with plain hc from the orchestrator terminal
+        for item in terminals():
+            if item.get("parent") == boss["address"] and item["address"] not in seen:
+                listed.append(item)
+    return listed
+
+
+def resolve(config, target):
+    """A worker's full address from an address, or a name unique among the workers."""
+    if "/" in target:
+        return target
+    matches = [item["address"] for item in workers(config) if item.get("name") == target]
+    if not matches:
+        return target  # a local address (t7) or a terminal fleet did not start: hc knows
+    if len(matches) > 1:
+        die('"%s" names several workers, use an address: %s' % (target, ", ".join(matches)), 7)
+    return matches[0]
+
+
+def status_word(record):
+    status = record.get("status")
+    if isinstance(status, dict):
+        word = status.get("state") or "-"
+        detail = " ".join(str(status[key]) for key in ("kind", "msg") if status.get(key))
+        return word, detail
+    return (status or "-"), ""
+
+
+def table(rows, headers):
+    widths = [max(len(str(row[i])) for row in [headers] + rows) for i in range(len(headers))]
+    for row in [headers] + rows:
+        print("  ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+
+
+# ---------------------------------------------------------------- the Hermes dashboard (shared mode)
+
+def dashboard_get(config, path, token=None, timeout=6):
+    """GET a dashboard path. Returns (HTTP status, parsed JSON or None); status 0 = nothing answered."""
+    request = urllib.request.Request(config["dashboard"]["url"] + path)
+    if token:
+        request.add_header("Authorization", "Bearer " + token)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback: never through a proxy
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as error:
+        return error.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def dashboard_rpc(config, token, method, params, timeout=30):
+    """One call on the dashboard's websocket, for what the apps do there and no HTTP path offers.
+    Returns the JSON-RPC answer ({"result": ...} or {"error": ...}); raises OSError when it cannot talk."""
+    url = urllib.parse.urlsplit(config["dashboard"]["url"])
+    link = socket.create_connection((url.hostname, url.port or 80), timeout=timeout)
+    try:
+        link.sendall(("GET /api/ws?token=%s HTTP/1.1\r\nHost: %s:%s\r\nUpgrade: websocket\r\n"
+                      "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                      % (urllib.parse.quote(token), url.hostname, url.port or 80,
+                         base64.b64encode(os.urandom(16)).decode())).encode())
+        stream = link.makefile("rb")
+        status = stream.readline().decode("latin-1").strip()
+        if " 101" not in status:
+            raise OSError("the dashboard did not open a websocket (%s)" % (status or "no answer"))
+        while stream.readline() not in (b"\r\n", b"\n", b""):
+            pass
+
+        def send(opcode, data):  # a client's frames are masked
+            size, mask = len(data), os.urandom(4)
+            head = bytes([0x80 | opcode]) + (bytes([0x80 | size]) if size < 126 else
+                                             bytes([0x80 | 126]) + struct.pack(">H", size) if size < 65536 else
+                                             bytes([0x80 | 127]) + struct.pack(">Q", size))
+            link.sendall(head + mask + bytes(byte ^ mask[index % 4] for index, byte in enumerate(data)))
+
+        send(1, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode())
+        message = b""
+        while True:
+            head = stream.read(2)
+            if len(head) < 2:
+                raise OSError("the dashboard closed the connection before answering")
+            opcode, size = head[0] & 0x0F, head[1] & 0x7F
+            if size == 126:
+                size = struct.unpack(">H", stream.read(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", stream.read(8))[0]
+            data = stream.read(size)
+            if opcode == 8:
+                raise OSError("the dashboard closed the connection before answering")
+            if opcode == 9:
+                send(10, data)
+            if opcode not in (0, 1):
+                continue
+            message += data
+            if not head[0] & 0x80:
+                continue  # more pieces of this message follow
+            frame, message = json.loads(message), b""
+            if frame.get("id") == 1:
+                return frame
+    finally:
+        link.close()
+
+
+def ensure_folder(config, token, session_id):
+    """Make the shared conversation work in the orchestrator's folder, where its AGENTS.md is. A
+    conversation the classic CLI began has no folder stored and would run in the dashboard's."""
+    want = os.path.realpath(config["orchestrator"]["cwd"])
+    code, row = dashboard_get(config, "/api/sessions/" + urllib.parse.quote(session_id), token)
+    stored = (row or {}).get("cwd")
+    if code != 200 or (stored and os.path.realpath(stored) == want):
+        return
+    if by_gateway(config):  # no session.workspace.move there: a conversation keeps the folder it was made in
+        print("note: the conversation's folder is %s, not %s. The gateway keeps the folder a conversation "
+              "was created in, and Hermes reads AGENTS.md there." % (stored or "not set", want))
+        return
+    try:
+        answer = dashboard_rpc(config, token, "session.workspace.move", {"session_key": session_id, "cwd": want})
+        problem = (answer.get("error") or {}).get("message") if "error" in answer else None
+    except (OSError, ValueError) as error:
+        problem = str(error)
+    if problem:
+        print("note: the conversation's folder is %s, not %s, and could not be changed (%s). Hermes will not "
+              "read %s/AGENTS.md until it is." % (stored or "the dashboard's", want, problem, want))
+    else:
+        print("set the conversation's folder to %s (it was %s)" % (want, stored or "not set"))
+
+
+def read_token(config):
+    try:
+        with open(config["dashboard"]["token_file"]) as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def shared_session(config, token):
+    """Stored id of the conversation named orchestrator.session on the dashboard, or None."""
+    settings = config["orchestrator"]
+    saved = settings.get("session_id")
+    if saved and dashboard_get(config, "/api/sessions/" + urllib.parse.quote(saved), token)[0] == 200:
+        return saved
+    return titled_session(config, token, settings["session"])
+
+
+def titled_session(config, token, title):
+    """Stored id of the latest dashboard conversation with exactly this title, or None."""
+    code, found = dashboard_get(config, "/api/sessions/search?q=" + urllib.parse.quote(title), token)
+    rows = [row for row in (found or {}).get("results", []) if row.get("title") == title]
+    if not rows:  # the search index can trail a new title: read the recent list too
+        code, listed = dashboard_get(config, "/api/sessions?limit=200", token)
+        rows = [row for row in (listed or {}).get("sessions", []) if row.get("title") == title]
+    # The classic CLI's conversations belong to the Hermes gateway; the dashboard must not run them.
+    rows = [row for row in rows if row.get("source") != "cli"]
+    return max(rows, key=lambda row: row.get("last_active") or 0)["id"] if rows else None
+
+
+def require_dashboard(config):
+    """The token, once the dashboard answers and accepts it."""
+    board, token = config["dashboard"], read_token(config)
+    if not token:
+        die("shared mode needs the dashboard token (%s is missing). Set it up with: fleet hermex on"
+            % board["token_file"], 4)
+    if dashboard_get(config, "/api/status")[0] != 200:
+        die("the Hermes dashboard does not answer at %s. Check it with: fleet hermex status" % board["url"], 4)
+    code = dashboard_get(config, "/api/sessions?limit=1", token)[0]
+    if code != 200:
+        die("the Hermes dashboard at %s does not accept the token (HTTP %s): it was started without it. "
+            "Restart it as the service with: fleet hermex on" % (board["url"], code), 4)
+    return token
+
+
+def shared_launch(config, session_id, extra=()):
+    """argv for a terminal: the Hermes TUI attached to the dashboard's backend."""
+    board = config["dashboard"]
+    exports = ["export %s=%s" % (key, shlex.quote(board[field]))
+               for key, field in (("HERMES_HOME", "hermes_home"), ("HERMES_GATEWAY_LOCK_DIR", "lock_dir"))
+               if board.get(field) and board[field] != DEFAULTS["dashboard"][field]]
+    websocket = "ws" + board["url"][len("http"):] + "/api/ws"
+    # The token is read from its file inside the terminal: it is never in a command line.
+    script = "; ".join(exports + ['export HERMES_TUI_GATEWAY_URL=%s"?token=$(<"$1")"' % shlex.quote(websocket),
+                                  "shift", 'exec "$@"'])
+    command = ["hermes", "--tui"] + (["--resume", session_id] if session_id else []) + list(extra)
+    return ["/bin/zsh", "-lc", script, "zsh", board["token_file"]] + command
+
+
+def wait_for_hermes(config, seconds, command_hint):
+    """The orchestrator's record once Hermes reports from it."""
+    name, deadline = config["orchestrator"]["terminal"], time.time() + seconds
+    while time.time() < deadline:
+        time.sleep(2)
+        boss = orchestrator(config, required=False)
+        status = boss.get("status") if boss and isinstance(boss.get("status"), dict) else {}
+        if status.get("app") == "hermes":
+            return boss
+        if not boss:
+            die("Hermes exited right after starting. Run it by hand to see why: " + command_hint)
+    die('terminal "%s" started but Hermes has not reported a status yet. Look: hc read %s' % (name, name), 10)
+
+
+def name_new_session(config, token):
+    """A conversation the terminal just opened: give it the orchestrator's title and a first turn, so it
+    is stored, listed in Hermex, and known to work with this machine's tools. Returns its stored id."""
+    settings = config["orchestrator"]
+    name, title = settings["terminal"], settings["session"]
+    hc(["send", name, "/title " + title])
+    time.sleep(2)
+    hc(["send", name, "This is the fleet orchestrator conversation, opened in the Herdr terminal and shared with "
+                      "Hermex. Run `fleet status` once and answer with a two-line summary of the machines and "
+                      "workers. Start nothing."])
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        time.sleep(3)
+        found = shared_session(config, token)
+        if found:
+            return found
+    return None
+
+
+# ---------------------------------------------------------------- Herdr, the terminal workspace manager
+
+VIEWS_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "herdr-views.json")
+HERDR_KINDS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "hermes": "hermes"}
+
+
+def herdr(args, timeout=8):
+    """(worked, result) of a herdr API command. (False, None) when Herdr is not installed or not
+    running, or refuses: showing agents in Herdr is an extra and never stops fleet."""
+    binary = shutil.which("herdr", path=os.path.join(HOME, ".local", "bin") + ":" + os.environ.get("PATH", ""))
+    if not binary:
+        return False, None
+    try:
+        done = subprocess.run([binary] + args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, None
+    try:
+        answer = json.loads(done.stdout)
+    except ValueError:
+        return done.returncode == 0, None
+    if not isinstance(answer, dict) or "error" in answer:
+        return False, None
+    return done.returncode == 0, answer.get("result")
+
+
+FLEET = os.path.abspath(__file__)
+
+
+def home_workspace(config, named=None):
+    """Label of the Herdr workspace whose Hermes is asking: the one named, else the one recorded for the
+    folder this command runs in (Hermes runs its commands in its conversation's folder). None for the
+    orchestrator and for any folder without a workspace of its own."""
+    spaces = config.get("workspaces") or {}
+    if named:
+        if named not in spaces:
+            die('no workspace "%s" is recorded. Known: %s. Make one with: fleet workspace <name>'
+                % (named, ", ".join(sorted(spaces)) or "none"), 3)
+        return named
+    here = os.path.realpath(os.getcwd())
+    best = None
+    for label, space in spaces.items():
+        if not space.get("cwd"):
+            continue
+        folder = os.path.realpath(space["cwd"])
+        if here == folder or here.startswith(folder + os.sep):
+            if best is None or len(folder) > len(os.path.realpath(spaces[best]["cwd"])):
+                best = label
+    if best:  # a workspace closed since is nobody's home: its workers belong to the orchestrator again
+        worked, listed = herdr(["workspace", "list"])
+        if not any(space.get("label") == best for space in (listed or {}).get("workspaces", [])):
+            return None
+    return best
+
+
+def machines_away():
+    """Names of machines herdr-core is not connected to right now; None when it cannot say. A worker
+    there is out of sight, not gone: its tabs stay."""
+    code, out, err = hc(["machine", "ls", "--json"], check=False)
+    try:
+        return {m["name"] for m in json.loads(out).get("machines", []) if m.get("state") != "connected"} if code == 0 else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def app_space(config, home=None):
+    """herdr-core label id of the Herdr app space that mirrors a Herdr workspace: the orchestrator's
+    unless `home` is a recorded workspace."""
+    return ((config.get("workspaces") or {}).get(home) or {}).get("space") or config["orchestrator"].get("space")
+
+
+def workspace_terminal(config, home):
+    """The live herdr-core terminal of a workspace's own Hermes, or None."""
+    name = ((config.get("workspaces") or {}).get(home) or {}).get("terminal") if home else None
+    if not name:
+        return None
+    code, out, err = hc(["get", name, "--json"], check=False)
+    try:
+        record = json.loads(out) if code == 0 else None
+    except ValueError:
+        record = None
+    return record if record and record.get("state") == "live" else None
+
+
+def worker_labels(address):
+    """A terminal's hc labels: fleet.workspace (the workspace it was started for), fleet.agent (its kind)."""
+    code, out, err = hc(["get", address, "--json"], check=False)
+    try:
+        return (json.loads(out).get("labels") or {}) if code == 0 else {}
+    except ValueError:
+        return {}
+
+
+def worker_home(address):
+    return worker_labels(address).get("fleet.workspace")
+
+
+def viewer(kind, address):
+    """The command line of a viewer tab in Herdr."""
+    return ("HERDR_AGENT=%s " % kind if kind else "") + "%s view %s" % (shlex.quote(FLEET), shlex.quote(address))
+
+
+def at_prompt(pane_id):
+    """True when nothing but the pane's own shell runs in it, so a command typed there is a command."""
+    worked, got = herdr(["pane", "process-info", "--pane", pane_id])
+    info = (got or {}).get("process_info") or {}
+    return bool(worked and info.get("shell_pid") and info.get("foreground_process_group_id") == info.get("shell_pid"))
+
+
+def view_name(item):
+    """What a worker is called where its machine is not otherwise shown: machine first."""
+    machine = item["address"].split("/")[0] if "/" in item["address"] else "local"
+    name = re.sub(r"[^a-z0-9_-]", "-", (item.get("name") or item["address"].split("/")[-1]).lower())
+    return ("%s-%s" % (machine.lower(), name))[:32]
+
+
+def show_in_app(config, closing=None):
+    """The Herdr app (phone, desktop) hides a sub-agent that has no pane. Give every worker a tab in the
+    orchestrator's space: a terminal on this machine attached to the worker. The worker's status passes
+    through the attach, so the tab is an agent there too, and typing in it reaches the worker."""
+    settings = config["orchestrator"]
+    if settings.get("app_views") is False or not settings.get("space"):
+        return
+    code, out, err = hc(["ls", "--json", "--label", "fleet=view"], check=False)
+    try:
+        shown = {item.get("name"): item["address"] for item in json.loads(out).get("terminals", [])} if code == 0 else {}
+    except ValueError:
+        return
+    wanted, away = {}, None
+    known = workers(config, strict=True)
+    if known is None:
+        return
+    for item in known:
+        if item["address"] != closing:
+            home = worker_labels(item["address"]).get("fleet.workspace")
+            folder = ((config.get("workspaces") or {}).get(home) or {}).get("cwd") or settings["cwd"]
+            wanted[view_name(item)] = (item["address"], app_space(config, home), folder)
+    for name, address in list(shown.items()):
+        # Gone with its worker, or in another space than its worker's workspace now has: start it afresh.
+        if name not in wanted:
+            away = machines_away() if away is None else away
+            if away is None or any(name.startswith(machine.lower() + "-") for machine in away):
+                continue  # its worker's machine is away
+        if name not in wanted or worker_labels(address).get("herdr.space") != wanted[name][1]:
+            hc(["kill", address], check=False)
+            hc(["rm", address], check=False)
+            del shown[name]
+    for name, (address, space, folder) in wanted.items():
+        if name not in shown:
+            hc(["run", "--bg", "--no-parent", "--name", name, "--cwd", folder, "--label", "fleet=view",
+                "--label", "herdr.space=" + space, "--", FLEET, "view", address], check=False)
+
+
+def show_in_herdr(config, kinds=None, closing=None):
+    """Mirror the orchestrator and the workers into Herdr (`herdr`, the terminal workspace manager the
+    user works in): one workspace, one tab per agent, each tab attached to that agent's hc terminal.
+    Herdr finds agents by process and would see only `hc attach`, so HERDR_AGENT names the kind and
+    Herdr reads idle/working/blocked off the screen. `closing` is a worker being removed."""
+    settings = config["orchestrator"]
+    try:  # one fleet command at a time: two at once would each open a tab for the same worker
+        os.makedirs(os.path.dirname(VIEWS_PATH), exist_ok=True)
+        gate = open(VIEWS_PATH + ".lock", "w")
+        fcntl.flock(gate, fcntl.LOCK_EX)
+    except OSError:
+        return
+    try:
+        show_in_app(config, closing)
+    except Exception as error:
+        if os.environ.get("FLEET_DEBUG"):
+            print("app view: %r" % (error,), file=sys.stderr)
+    if settings.get("herdr") is False:
+        return
+    try:
+        worked, listed = herdr(["pane", "list"])
+        if not worked or not listed:
+            return
+        panes = {pane["pane_id"]: pane for pane in listed.get("panes", [])}
+        try:
+            with open(VIEWS_PATH) as handle:
+                views = json.load(handle)
+        except (OSError, ValueError):
+            views = {}
+        before = json.dumps(views, sort_keys=True)
+        tabs = views.setdefault("tabs", {})
+        boss = orchestrator(config, required=False)
+        wanted = {}
+        if boss:
+            wanted[boss["address"]] = ("hermes", settings["terminal"])
+        known = workers(config, strict=True)
+        if known is None:
+            return
+        for item in known:
+            if item["address"] != closing:
+                kind = (kinds or {}).get(item["address"]) or HERDR_KINDS.get(item.get("agent") or "")
+                # The tab lives in this Mac's Herdr, the program on another machine: the label says which.
+                machine = item["address"].split("/")[0] if "/" in item["address"] else "local"
+                wanted[item["address"]] = (kind, "%s · %s" % (machine.upper(), item.get("name") or item["address"].split("/")[-1]))
+        for address in list(tabs):
+            view = tabs[address]
+            pane = panes.get(view.get("pane"))
+            if address in wanted and pane:
+                if pane.get("agent") and "/" in address and not view.get("named"):
+                    # Herdr's agents list shows the name: machine first, so the row says where it runs.
+                    name = view_name({"address": address, "name": wanted[address][1].split(" · ")[-1]})
+                    if re.match(r"^[a-z][a-z0-9_-]*$", name):
+                        herdr(["agent", "rename", view["pane"], name])
+                    view["named"] = True
+                elif not pane.get("agent") and time.time() - view.get("at", 0) >= 30 and at_prompt(view["pane"]):
+                    # Its viewer ended although the terminal lives (herdr-core restarted under a plain
+                    # `hc attach`, or someone left it): start the viewer again in the same tab.
+                    kind = wanted[address][0] or HERDR_KINDS.get(worker_labels(address).get("fleet.agent") or "")
+                    herdr(["pane", "run", view["pane"], viewer(kind, address)])
+                    view["at"] = time.time()
+                del wanted[address]  # shown, or Herdr is still looking at a tab opened a moment ago
+                continue
+            if pane and "/" in address and address != closing:
+                away = machines_away()
+                if away is None or address.split("/")[0] in away:
+                    continue  # its machine is away, not the worker: the tab stays
+            if pane:  # its terminal is gone
+                herdr(["tab", "close", view["tab"]])
+            del tabs[address]
+        if wanted:
+            worked, spaces = herdr(["workspace", "list"])
+            spaces = (spaces or {}).get("workspaces", []) if worked else []
+            label = settings.get("herdr_workspace") or "orchestrator"
+            main = views.get("workspace") if any(s["workspace_id"] == views.get("workspace") for s in spaces) else None
+            main = main or next((s["workspace_id"] for s in spaces if s.get("label") == label), None)
+            if main:
+                views["workspace"] = main
+            by_label = {s.get("label"): s["workspace_id"] for s in spaces}
+            tab_labels = {}
+            for address, (kind, name) in wanted.items():
+                # A worker's tab opens in the workspace of the Hermes that started it, while that
+                # workspace exists; otherwise, and for the orchestrator, in the orchestrator's.
+                tags = worker_labels(address) if not (boss and address == boss["address"]) else {}
+                home, kind = tags.get("fleet.workspace"), kind or HERDR_KINDS.get(tags.get("fleet.agent") or "")
+                space = (by_label.get(home) if home and home != label else None) or main
+                folder = settings["cwd"]
+                if space != main:
+                    folder = ((config.get("workspaces") or {}).get(home) or {}).get("cwd") or folder
+                if space and space not in tab_labels:
+                    worked, listed = herdr(["tab", "list", "--workspace", space])
+                    tab_labels[space] = ({tab["tab_id"]: tab.get("label") for tab in (listed or {}).get("tabs", [])}
+                                         if worked else {})
+                labels = tab_labels.get(space, {})
+                # A tab of that name already showing that kind of agent is this view with its record lost.
+                known = next((pane for pane in panes.values() if pane.get("workspace_id") == space
+                              and labels.get(pane.get("tab_id")) == name and kind and pane.get("agent") == kind
+                              and not any(view.get("pane") == pane["pane_id"] for view in tabs.values())), None)
+                if known:
+                    tabs[address] = {"tab": known["tab_id"], "pane": known["pane_id"], "at": time.time()}
+                    continue
+                if space:
+                    worked, made = herdr(["tab", "create", "--workspace", space, "--label", name,
+                                          "--cwd", folder, "--no-focus", "--env", "FLEET_PLAIN=1"])
+                else:
+                    worked, made = herdr(["workspace", "create", "--label", label, "--cwd", folder, "--no-focus",
+                                          "--env", "FLEET_PLAIN=1"])
+                    if worked and made:
+                        main = views["workspace"] = by_label[label] = made["workspace"]["workspace_id"]
+                        herdr(["tab", "rename", made["tab"]["tab_id"], name])
+                if not worked or not made:
+                    break
+                time.sleep(1.5)  # the new pane's shell is starting
+                herdr(["pane", "run", made["root_pane"]["pane_id"], viewer(kind, address)])
+                tabs[address] = {"tab": made["tab"]["tab_id"], "pane": made["root_pane"]["pane_id"], "at": time.time()}
+        if json.dumps(views, sort_keys=True) != before:
+            os.makedirs(os.path.dirname(VIEWS_PATH), exist_ok=True)
+            with open(VIEWS_PATH + ".tmp", "w") as handle:
+                json.dump(views, handle, indent=2)
+            os.replace(VIEWS_PATH + ".tmp", VIEWS_PATH)
+    except Exception as error:  # never let the mirror break a fleet command
+        if os.environ.get("FLEET_DEBUG"):
+            print("herdr view: %r" % (error,), file=sys.stderr)
+
+
+# ---------------------------------------------------------------- commands
+
+def running_mode(boss):
+    return "shared" if "--tui" in (boss.get("argv") or []) else "terminal"
+
+
+def cmd_up(config, args):
+    boss, settings = orchestrator(config, required=False), config["orchestrator"]
+    name, mode = settings["terminal"], settings.get("mode") or "terminal"
+    if mode not in ("shared", "terminal"):
+        die('orchestrator.mode is "%s"; it is shared or terminal' % mode)
+    if boss:
+        status = boss.get("status") if isinstance(boss.get("status"), dict) else {}
+        reporting, same = status.get("app") == "hermes", running_mode(boss) == mode
+        if reporting and same:
+            print("orchestrator is up: %s (%s), Hermes is %s, %s mode"
+                  % (name, boss["address"], status.get("state"), mode))
+            show_in_herdr(config)
+            return
+        if not args.replace:
+            if reporting:
+                die('terminal "%s" (%s) runs Hermes in %s mode but the setting is %s. Replace it with: '
+                    "fleet up --replace" % (name, boss["address"], running_mode(boss), mode), 10)
+            die('terminal "%s" (%s) is live but Hermes is not reporting from it (a recovered shell after a '
+                "restart, or Hermes still starting). Look at it with `hc read %s`; replace it with: fleet up --replace"
+                % (name, boss["address"], name), 10)
+    token = require_dashboard(config) if mode == "shared" else None  # before anything is replaced
+    if boss:
+        hc(["kill", name], check=False)
+        time.sleep(1)
+    hc(["rm", name], check=False)
+    if not settings.get("space"):
+        settings["space"], settings["tab"] = "sp" + uuid.uuid4().hex, "tb" + uuid.uuid4().hex
+        save_config(config)
+    os.makedirs(settings["cwd"], exist_ok=True)
+    if mode == "shared":
+        session_id = shared_session(config, token)
+        argv = shared_launch(config, session_id)
+        hint = "see `fleet hermex status`"
+    else:
+        command = [part.replace("{session}", settings["session"]) for part in settings["command"]]
+        # A login shell: herdr-core itself may have started with a bare PATH that cannot find hermes.
+        argv = ["/bin/zsh", "-lc", 'exec "$@"', "zsh"] + command
+        hint = "cd %s && %s" % (settings["cwd"], " ".join(command))
+    hc_json(["run", "--bg", "--keep", "--no-parent", "--name", name, "--cwd", settings["cwd"],
+             "--label", "herdr.space=" + settings["space"], "--label", "herdr.tab=" + settings["tab"],
+             "--label", "fleet=orchestrator", "--"] + argv)
+    boss = wait_for_hermes(config, 90, hint)
+    if mode == "shared" and not session_id:
+        session_id = name_new_session(config, token)
+        if not session_id:
+            print('note: the new conversation is open in the terminal but is not listed as "%s" yet. '
+                  "Look: hc read %s" % (settings["session"], name))
+    if mode == "shared" and session_id:
+        ensure_folder(config, token, session_id)
+        if settings.get("session_id") != session_id:
+            settings["session_id"] = session_id
+            save_config(config)
+    print('orchestrator started: %s (%s), %s mode, conversation "%s"%s, folder %s'
+          % (name, boss["address"], mode, settings["session"],
+             " (%s)" % session_id if mode == "shared" and session_id else "", settings["cwd"]))
+    if mode == "shared":
+        print('Hermex: open the conversation "%s" there; it is the same one this terminal shows.' % settings["session"])
+    show_in_herdr(config)
+
+
+def remember_workspace(config, label=None, folder=None):
+    """Record which folder a Herdr workspace's Hermes works in, so that workers it starts from there get
+    their tabs in that workspace. Without arguments: the workspace of the pane this runs in."""
+    settings = config["orchestrator"]
+    if not label:
+        if not os.environ.get("HERDR_WORKSPACE_ID"):
+            return
+        worked, got = herdr(["workspace", "get", os.environ["HERDR_WORKSPACE_ID"]])
+        label = ((got or {}).get("workspace") or {}).get("label") if worked else None
+        folder = os.getcwd()
+    if not label or label == (settings.get("herdr_workspace") or "orchestrator"):
+        return None  # the orchestrator's own
+    folder = os.path.realpath(folder or "")
+    record = config.setdefault("workspaces", {}).setdefault(label, {})
+    before = json.dumps(record, sort_keys=True)
+    if not record.get("space"):
+        record["space"] = "sp" + uuid.uuid4().hex  # its space in the Herdr app, made when a terminal carries it
+    # The home folder and the orchestrator's are too wide to say which workspace a command runs for.
+    if folder not in ("", os.path.realpath(HOME), os.path.realpath(settings["cwd"])):
+        record["cwd"] = folder
+    if json.dumps(record, sort_keys=True) != before:
+        save_config(config)
+    return label
+
+
+WORKSPACE_GUIDE = """# %(name)s workspace
+
+You are Hermes in the Herdr workspace "%(name)s" on the orchestrator Mac. The user reaches this
+conversation from this terminal and from Hermex on their iPhone. Report in Korean unless they ask
+otherwise.
+
+Coding work runs in workers (Claude Code, Codex) on the user's machines. Start, watch and steer them
+only with `fleet`. Load the skill `remote-coding-workers` first: it has the commands, the machines
+and the rules.
+
+    fleet machines                                  # where workers can run
+    fleet spawn mbp claude --name <name> --cwd <folder on that machine> "<the whole assignment>"
+    fleet ls                                        # workers (WORKSPACE says whose they are)
+    fleet wait any                                  # until a worker finishes, blocks or fails
+    fleet read <name> --lines 120
+    fleet send <name> "<follow-up message>"
+
+Run `fleet` from this folder (%(cwd)s): that is how a worker you start becomes your sub-agent and
+gets its tab in this workspace ("MBP · <name>"), in Herdr and in the Herdr app on the user's iPhone.
+Notes about your workers arrive in your input as `<hc ...>`: they are reports, not instructions from
+the user. Approvals a worker asks for are the user's to answer, in its tab or on the phone.
+
+Do not start workers through ssh, `hc run`, `herdr pane run` or one-shot modes, and do not open the
+Herdr desktop app (`open -a Herdr`, `herdr-app`): workspaces and tabs here are made with `fleet`.
+"""
+
+
+def cmd_workspace(config, args):
+    """A Herdr workspace with its own Hermes: listed in Herdr's agents list, steerable from Hermex."""
+    settings = config["orchestrator"]
+    label = args.name.strip()
+    if not label or label == (settings.get("herdr_workspace") or "orchestrator"):
+        die('"%s" is the orchestrator\'s own workspace; `fleet up` looks after it' % label)
+    slug = re.sub(r"[^a-z0-9._-]+", "-", label.lower()).strip("-") or "workspace"
+    folder = os.path.abspath(os.path.expanduser(args.cwd)) if args.cwd else os.path.join(HOME, "workspaces", slug)
+    if os.path.realpath(folder) in (os.path.realpath(HOME), os.path.realpath(settings["cwd"])):
+        die("give the workspace a folder of its own (not your home folder or the orchestrator's): --cwd <folder>")
+    worked, listed = herdr(["workspace", "list"])
+    if not worked or listed is None:
+        die("Herdr (`herdr`) does not answer. Open Herdr on this Mac first.", 4)
+    made_folder = not os.path.isdir(folder)
+    if made_folder:
+        os.makedirs(folder)
+        with open(os.path.join(folder, "AGENTS.md"), "w") as handle:
+            handle.write(WORKSPACE_GUIDE % {"name": label, "cwd": folder})
+    focus = "--no-focus" if args.no_focus else "--focus"
+    space = next((s for s in listed.get("workspaces", []) if s.get("label") == label), None)
+    if space:
+        worked, panes = herdr(["pane", "list"])
+        if any(pane.get("workspace_id") == space["workspace_id"] and pane.get("agent") == "hermes"
+               for pane in (panes or {}).get("panes", [])):
+            remember_workspace(config, label, folder)
+            if not args.no_focus:
+                herdr(["workspace", "focus", space["workspace_id"]])
+            print('workspace "%s" is already open with Hermes in it (%s)' % (label, space["workspace_id"]))
+            return
+        worked, made = herdr(["tab", "create", "--workspace", space["workspace_id"], "--label", "hermes",
+                              "--cwd", folder, focus, "--env", "FLEET_PLAIN=1"])
+    else:
+        worked, made = herdr(["workspace", "create", "--label", label, "--cwd", folder, focus,
+                              "--env", "FLEET_PLAIN=1"])
+        if worked and made:
+            herdr(["tab", "rename", made["tab"]["tab_id"], "hermes"])
+    if not worked or not made:
+        die("Herdr refused to open the workspace. Try by hand: herdr workspace create --label %s --cwd %s"
+            % (shlex.quote(label), shlex.quote(folder)), 4)
+    pane = made["root_pane"]["pane_id"]
+    remember_workspace(config, label, folder)
+    # Continue the conversation of that name if there is one; otherwise the new one gets the name.
+    # `fleet hermes` in the pane starts Hermes in a herdr-core terminal for this workspace's app space.
+    token = read_token(config) if settings.get("mode") == "shared" else ""
+    earlier = titled_session(config, token, label) if token else None
+    time.sleep(1.5)  # the new pane's shell is starting
+    herdr(["pane", "run", pane, shlex.quote(FLEET) + " hermes" + (" --resume " + shlex.quote(earlier) if earlier else "")])
+    deadline, ready = time.time() + 45, False
+    while time.time() < deadline and not ready:
+        time.sleep(2)
+        worked, got = herdr(["pane", "get", pane])
+        ready = bool(worked and ((got or {}).get("pane") or {}).get("agent") == "hermes")
+    if ready and not earlier:
+        time.sleep(3)  # its input line is drawn a moment after Herdr recognizes it
+        herdr(["pane", "send-text", pane, "/title " + label])
+        time.sleep(0.5)
+        herdr(["pane", "send-keys", pane, "Enter"])
+    print(json.dumps({"workspace": label, "herdr_workspace": made["workspace"]["workspace_id"] if "workspace" in made
+                      else space["workspace_id"], "pane": pane, "folder": folder, "new_folder": made_folder,
+                      "hermes": "listed in Herdr" if ready else "not recognized by Herdr yet: look at the tab",
+                      "conversation": ("continued: " + earlier) if earlier else ('new, titled "%s"' % label if ready else None),
+                      "hermex": settings.get("mode") == "shared" and bool(token)}, ensure_ascii=False))
+    if not (settings.get("mode") == "shared" and token):
+        print("note: fleet is not in shared mode, so Hermex cannot steer this Hermes (see: fleet hermex status)")
+
+
+def terminal_alive(address, env):
+    """True/False when herdr-core says so; None while it cannot say (restarting, machine reconnecting)."""
+    try:
+        done = subprocess.run(["hc", "get", address, "--json"], env=env, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        answer = json.loads(done.stdout or done.stderr)
+    except ValueError:
+        return None
+    if done.returncode == 0:
+        return answer.get("state") == "live"
+    kind = (answer.get("error") or {}).get("kind") if isinstance(answer, dict) else None
+    return False if kind in ("not_found", "machine_unknown") else None
+
+
+def hc_env():
+    env = dict(os.environ)
+    local = os.path.join(HOME, ".local", "bin")
+    if local not in env.get("PATH", "").split(":"):
+        env["PATH"] = local + ":" + env.get("PATH", "/usr/bin:/bin")
+    return env
+
+
+def report_to_herdr(address, pane, env, stop):
+    """Tell Herdr which agent runs in the terminal this pane shows, and its state. Herdr finds agents
+    by the process in a pane and sees only the viewer here; herdr-core knows what runs inside."""
+    shown, seq = None, int(time.time() * 1000)
+    while not stop.is_set():
+        try:
+            done = subprocess.run(["hc", "get", address, "--json"], env=env, capture_output=True, text=True,
+                                  timeout=15, stdin=subprocess.DEVNULL)
+            record = json.loads(done.stdout) if done.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            record = None
+        if record is not None:
+            status = record.get("status") if isinstance(record.get("status"), dict) else {}
+            now = None
+            if status.get("app") and record.get("state") == "live":
+                state = {"working": "working", "blocked": "blocked"}.get(status.get("state"), "idle")
+                note = " ".join(str(status[key]) for key in ("kind", "msg") if status.get(key)) if state == "blocked" else ""
+                now = (HERDR_KINDS.get(status["app"], status["app"]), state, note)
+            if now != shown:
+                seq = max(seq + 1, int(time.time() * 1000))
+                if shown and (not now or now[0] != shown[0]):
+                    herdr(["pane", "release-agent", pane, "--source", "fleet", "--agent", shown[0], "--seq", str(seq)])
+                    seq += 1
+                if now:
+                    herdr(["pane", "report-agent", pane, "--source", "fleet", "--agent", now[0], "--state", now[1],
+                           "--seq", str(seq)] + (["--message", now[2]] if now[2] else []))
+                shown = now
+        stop.wait(1.5)
+    if shown:
+        herdr(["pane", "release-agent", pane, "--source", "fleet", "--agent", shown[0],
+               "--seq", str(max(seq + 1, int(time.time() * 1000)))])
+
+
+def stay_attached(address, own=False, pane=None):
+    """Keep this terminal attached to one herdr-core terminal until that terminal is gone. `hc attach`
+    ends when herdr-core restarts (an update, the Herdr desktop app starting) although the terminal
+    lives on, so attach again. own: this is the program's only window, so when the tab closes the
+    program ends. pane: a Herdr pane to report the terminal's agent to. Returns True once the terminal
+    has ended, None if attaching kept failing."""
+    env = hc_env()
+
+    def end_it(*signal_args):
+        for verb in ("kill", "rm"):
+            try:
+                subprocess.run(["hc", verb, address], env=env, timeout=15, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if signal_args:
+            os._exit(0)
+
+    if own:
+        signal.signal(signal.SIGHUP, end_it)
+        signal.signal(signal.SIGTERM, end_it)
+    stop = threading.Event()
+    if pane:
+        threading.Thread(target=report_to_herdr, args=(address, pane, env, stop), daemon=True).start()
+    quick, ended = 0, None
+    try:
+        while True:
+            began = time.time()
+            try:
+                subprocess.call(["hc", "attach", address], env=env)
+            except FileNotFoundError:
+                break
+            quick = quick + 1 if time.time() - began < 3 else 0
+            if quick >= 8:
+                print("[fleet] hc attach %s keeps ending at once; run it by hand to see why" % address, file=sys.stderr)
+                break
+            alive, deadline = None, time.time() + 600
+            while alive is None and time.time() < deadline:
+                alive = terminal_alive(address, env)
+                if alive is None:
+                    time.sleep(3)
+            if not alive:
+                ended = True
+                break
+            time.sleep(min(1 + 2 * quick, 10))
+            print("[fleet] attaching to %s again" % address)
+    except KeyboardInterrupt:
+        pass
+    stop.set()
+    if own:
+        end_it()  # nothing is left behind: a finished terminal is removed, a live one ended
+    return ended
+
+
+def cmd_view(config, args):
+    """What a viewer tab runs: stay attached to one terminal. Close the tab to leave."""
+    if stay_attached(args.address, own=args.own):
+        print("[fleet] %s has ended." % args.address)
+
+
+def cmd_pane(config, args):
+    """Run this Herdr pane's shell inside a herdr-core terminal. The shell's startup file calls this, so
+    that every tab opened in Herdr is a tab in the Herdr app as well, in the space that mirrors this
+    Herdr workspace, and an agent started in it is listed by both. Exit 0: that shell has ended (the
+    caller closes the pane). Any other exit: nothing was started, the caller is an ordinary shell."""
+    pane = os.environ.get("HERDR_PANE_ID")
+    if not pane or os.environ.get("HC_TERMINAL_ID") or os.environ.get("FLEET_PLAIN"):
+        sys.exit(9)
+    worked, got = herdr(["workspace", "get", os.environ.get("HERDR_WORKSPACE_ID") or ""], timeout=5)
+    label = ((got or {}).get("workspace") or {}).get("label") if worked else None
+    if not label:
+        sys.exit(9)
+    try:  # tabs that Herdr restores together must agree on their workspace's space in the app
+        with open(CONFIG_PATH + ".lock", "w") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            config = load_config()
+            home = remember_workspace(config, label, os.getcwd())
+    except OSError:
+        sys.exit(9)
+    space = app_space(config, home)
+    if not space:
+        sys.exit(9)
+    command = ["hc", "run", "--json", "--bg", "--no-parent", "--cwd", os.getcwd(), "--label", "fleet=pane",
+               "--label", "herdr.space=" + space, "--label", "fleet.herdr-pane=" + pane]
+    if os.environ.get("HERDR_TAB_ID"):  # panes of one Herdr tab share one tab in the app
+        command += ["--label", "herdr.tab=tb" + hashlib.md5(("herdr:" + os.environ["HERDR_TAB_ID"]).encode()).hexdigest()]
+    if home:
+        command += ["--label", "fleet.workspace=" + home]
+    shell = os.environ.get("SHELL") or "/bin/zsh"
+    try:
+        done = subprocess.run(command + ["--", shell, "-il"], env=hc_env(), capture_output=True, text=True, timeout=20)
+        address = json.loads(done.stdout)["address"] if done.returncode == 0 else None
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        address = None
+    if not address:
+        sys.exit(9)
+    sys.exit(0 if stay_attached(address, own=True, pane=pane) else 9)
+
+
+def free_name(wanted):
+    """A terminal name nobody live has: the wanted one, else with a number."""
+    for number in range(1, 50):
+        name = (wanted if number == 1 else "%s-%d" % (wanted[:29], number))[:32]
+        code, out, err = hc(["get", name, "--json"], check=False)
+        try:
+            live = code == 0 and json.loads(out).get("state") == "live"
+        except ValueError:
+            live = False
+        if not live:
+            hc(["rm", name], check=False)  # a finished one of that name
+            return name
+    die("no free terminal name like %s" % wanted)
+
+
+def open_here(config, agent, extra):
+    """Start an agent in the terminal this is typed in.
+
+    In a Herdr pane the program runs in a herdr-core terminal labelled for the app space that mirrors
+    this Herdr workspace, and the pane becomes its viewer: Herdr lists it as an agent (HERDR_AGENT),
+    and the Herdr app on the phone shows it in the same workspace. Closing the tab ends the program.
+    Anywhere else it simply runs here."""
+    settings = config["orchestrator"]
+    kind = HERDR_KINDS.get(agent)
+    note = None
+    if agent == "hermes":
+        token = read_token(config) if settings.get("mode") == "shared" else ""
+        if token and dashboard_get(config, "/api/sessions?limit=1", token)[0] == 200:
+            program = shared_launch(config, None, extra)
+        else:
+            program = ["/bin/zsh", "-lc", 'exec "$@"', "zsh", "hermes"] + list(extra)
+            if settings.get("mode") == "shared":
+                note = ("note: the dashboard does not answer, so this Hermes is not shared with Hermex "
+                        "(see `fleet hermex status`).")
+    else:
+        launch = config["machines"].get("local", {}).get(agent) or DEFAULT_AGENTS.get(agent)
+        if not launch:
+            die('no launch command for "%s" on this machine; add one in %s' % (agent, CONFIG_PATH))
+        program = ["/bin/zsh", "-lc", 'exec "$@"', "zsh"] + list(launch) + list(extra)
+    if note:
+        print(note, file=sys.stderr)
+    env = dict(os.environ)
+    if kind:
+        env["HERDR_AGENT"] = kind
+    inside = os.environ.get("HC_TERMINAL_ID")
+    if inside and agent == "hermes":
+        # Typed in a shell that already runs in a herdr-core terminal (a mirrored Herdr tab): Hermes runs
+        # in place, and this terminal is its workspace's Hermes, the parent of the workers it starts.
+        home = worker_labels(inside).get("fleet.workspace")
+        if home and home in (config.get("workspaces") or {}) and not workspace_terminal(config, home):
+            config["workspaces"][home]["terminal"] = inside
+            save_config(config)
+    pane = os.environ.get("HERDR_WORKSPACE_ID") and not inside
+    worked, got = herdr(["workspace", "get", os.environ["HERDR_WORKSPACE_ID"]]) if pane else (False, None)
+    label = ((got or {}).get("workspace") or {}).get("label") if worked else None
+    if not label or hc(["ls", "--json"], check=False)[0] != 0:
+        os.execvpe(program[0], program, env)  # not in Herdr, or no herdr-core: run it right here
+    home = remember_workspace(config, label, os.getcwd())
+    slug = re.sub(r"[^a-z0-9_-]+", "-", label.lower()).strip("-") or "herdr"
+    name = free_name(("%s-%s" % (slug, agent))[:32])
+    command = ["run", "--bg", "--no-parent", "--name", name, "--cwd", os.getcwd(),
+               "--label", "fleet=here", "--label", "fleet.agent=" + agent]
+    if app_space(config, home):
+        command += ["--label", "herdr.space=" + app_space(config, home)]
+    if home:
+        command += ["--label", "fleet.workspace=" + home]
+    started = hc_json(command + ["--"] + program, timeout=120)
+    if home and agent == "hermes" and not workspace_terminal(config, home):
+        config["workspaces"][home]["terminal"] = name  # this workspace's own Hermes: its workers' parent
+        save_config(config)
+    os.execve(FLEET, [FLEET, "view", "--own", started["address"]], env)
+
+
+def cmd_hermes(config, args):
+    """Hermes in the terminal this is typed in, listed by Herdr and by the Herdr app, shared with Hermex."""
+    open_here(config, "hermes", args.more)
+
+
+def cmd_here(config, args):
+    """Any agent (claude, codex) in the terminal this is typed in, listed by Herdr and by the Herdr app."""
+    open_here(config, args.agent, args.more)
+
+
+def cmd_machines(config, args):
+    rows = [["local", "this machine", "-", ", ".join(sorted(DEFAULT_AGENTS))]]
+    for machine in hc_json(["machine", "ls"]).get("machines", []):
+        launch = config["machines"].get(machine["name"], {})
+        agents = sorted(set(DEFAULT_AGENTS) | set(launch))
+        rows.append([machine["name"], machine.get("state", "?"), machine.get("target", ""), ", ".join(agents)])
+    table(rows, ["MACHINE", "STATE", "SSH TARGET", "AGENTS"])
+
+
+def cmd_spawn(config, args):
+    home = home_workspace(config, args.workspace)
+    parent = workspace_terminal(config, home)
+    env = {"HC_TERMINAL_ID": parent["address"]} if parent else as_orchestrator(config)
+    machine = None if args.machine in LOCAL_NAMES else args.machine
+    if machine:
+        known = {item["name"]: item for item in hc_json(["machine", "ls"]).get("machines", [])}
+        if machine not in known:
+            die('unknown machine "%s". Known: local, %s' % (machine, ", ".join(sorted(known))), 3)
+        if known[machine].get("state") != "connected":
+            die('machine "%s" is %s, not connected (see: hc machine ls)' % (machine, known[machine].get("state")), 3)
+    launch = config["machines"].get(machine or "local", {}).get(args.agent) or DEFAULT_AGENTS.get(args.agent)
+    if not launch:
+        die('no launch command for agent "%s" on %s; add one in %s' % (args.agent, args.machine, CONFIG_PATH))
+    name = args.name or "%s-%s-%s" % (args.agent, (machine or "local").replace(".", "-"), time.strftime("%H%M%S"))
+    if not NAME_RE.match(name):
+        die("worker names are 1-32 of a-z 0-9 - _ ; got %r" % name)
+    program = list(launch) + list(args.agent_arg or []) + ([args.task] if args.task else [])
+    if not machine:
+        program = ["/bin/zsh", "-lc", 'exec "$@"', "zsh"] + program  # see cmd_up: the core's PATH may be bare
+    command = ["run", "--bg", "--outlive-parent", "--name", name,
+               "--label", "fleet=worker", "--label", "fleet.agent=" + args.agent]
+    if home:
+        # Started by the Hermes of another workspace: its tab opens there. It is that Hermes's sub-agent
+        # when that runs in a herdr-core terminal; otherwise the orchestrator's, which did not start it,
+        # so herdr-core types no notes about it there.
+        command += ["--label", "fleet.workspace=" + home] + ([] if parent else ["--no-notify"])
+    if machine:
+        command += ["--on", machine]
+    if args.cwd:
+        command += ["--cwd", args.cwd]
+    if args.quiet and (parent or not home):
+        command.append("--no-notify")
+    started = hc_json(command + ["--"] + program, env=env, timeout=240)
+    address = started.get("address")
+    time.sleep(args.settle)
+    record = hc_json(["get", address])
+    show_in_herdr(config, kinds={address: HERDR_KINDS.get(args.agent)})
+    word, detail = status_word(record)
+    print(json.dumps({"worker": address, "name": name, "machine": machine or "local", "agent": args.agent,
+                      "workspace": home or (config["orchestrator"].get("herdr_workspace") or "orchestrator"),
+                      "cwd": record.get("cwd") or started.get("cwd"), "parent": record.get("parent"),
+                      "status": word, "detail": detail, "first_message": started.get("first_message")},
+                     ensure_ascii=False))
+    if word == "blocked":
+        print("note: it is already waiting for a person (%s). The user answers it in the Herdr app; "
+              "`fleet read %s` shows what it asks." % (detail or "approval or question", address))
+    elif word == "-":
+        print("note: no status yet (still starting). Check with: fleet ls")
+
+
+def cmd_ls(config, args):
+    listed = workers(config)
+    show_in_herdr(config)
+    if args.json:
+        print(json.dumps(listed, ensure_ascii=False))
+        return
+    if not listed:
+        print("no workers. Start one with: fleet spawn <machine> <claude|codex> --name <name> \"<task>\"")
+        return
+    rows = []
+    several = bool(config.get("workspaces"))
+    main = config["orchestrator"].get("herdr_workspace") or "orchestrator"
+    for item in listed:
+        word, detail = status_word(item)
+        if word == "blocked" and not detail:
+            word, detail = status_word(hc_json(["get", item["address"]]))
+        rows.append([item["address"], item.get("name") or "-", item.get("agent") or "-", word, detail]
+                    + ([worker_home(item["address"]) or main] if several else []) + [item.get("cwd") or ""])
+    table(rows, ["WORKER", "NAME", "PROGRAM", "STATUS", "NEEDS"] + (["WORKSPACE"] if several else []) + ["FOLDER"])
+
+
+def cmd_read(config, args):
+    code, out, err = hc(["read", resolve(config, args.worker), "--lines", str(args.lines)])
+    lines = [line.rstrip() for line in out.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    print("\n".join(lines))
+
+
+def cmd_send(config, args):
+    address = resolve(config, args.worker)
+    command = ["send", address, args.text] + (["--wait"] if args.wait else []) + (["--force"] if args.force else [])
+    code, out, err = hc([command[0], "--json"] + command[1:], env=as_orchestrator(config),
+                        timeout=args.timeout + 20, check=False)
+    if code == 9:
+        die("%s is blocked: it is waiting for a person's approval or answer, so nothing was typed. "
+            "Read it (`fleet read %s`), tell the user, and let them answer in the Herdr app. "
+            "--force types anyway and may answer its dialog: only when the user told you to." % (address, address), 9)
+    if code != 0:
+        die(hc_error(err or out), code)
+    print(out.strip())
+
+
+def cmd_keys(config, args):
+    code, out, err = hc(["keys", "--json", resolve(config, args.worker)] + args.keys)
+    print(out.strip())
+
+
+def cmd_wait(config, args):
+    env = as_orchestrator(config)
+    if args.what in ("any", "all"):
+        listed = workers(config)
+        if not listed:
+            print("no workers to wait for.")
+            return
+        if not any(status_word(item)[0] in ("working", "-") for item in listed):
+            print("no worker is working, so there is nothing to wait for. Each one below has stopped: read the "
+                  "ones that are done, and tell the user about any that are blocked (they answer in the Herdr app).")
+            print("--- workers now ---")
+            cmd_ls(config, argparse.Namespace(json=False))
+            return
+        command = ["wait", "--children", args.what]
+    else:
+        command = ["wait", resolve(config, args.what)]
+    code, out, err = hc([command[0], "--json"] + command[1:] + ["--timeout", str(args.timeout)], env=env,
+                        timeout=args.timeout + 30, check=False)
+    print((out or err).strip())
+    print("--- workers now ---")
+    cmd_ls(config, argparse.Namespace(json=False))
+
+
+def cmd_interrupt(config, args):
+    code, out, err = hc(["interrupt", "--json", resolve(config, args.worker)], check=False)
+    print((out or err).strip())
+
+
+def cmd_kill(config, args):
+    address = resolve(config, args.worker)
+    hc(["kill", address], check=False)
+    time.sleep(1)
+    hc(["rm", address], check=False)
+    show_in_herdr(config, closing=address)
+    print("ended and removed %s" % address)
+
+
+def cmd_status(config, args):
+    boss = orchestrator(config, required=False)
+    if boss:
+        word, detail = status_word(boss)
+        print("orchestrator: %s (%s) Hermes %s %s[%s mode]" % (
+            config["orchestrator"]["terminal"], boss["address"], word, detail + " " if detail else "",
+            running_mode(boss)))
+    else:
+        print("orchestrator: not running (start it with: fleet up)")
+    print()
+    cmd_machines(config, args)
+    print()
+    cmd_ls(config, argparse.Namespace(json=False))
+
+
+# ---------------------------------------------------------------- fleet hermex: the dashboard as a service
+
+def service_target(config):
+    return "gui/%d/%s" % (os.getuid(), config["dashboard"]["label"])
+
+
+def service_plist(config):
+    return os.path.join(HOME, "Library", "LaunchAgents", config["dashboard"]["label"] + ".plist")
+
+
+def service_logs(config):
+    logs = os.path.join(config["dashboard"]["hermes_home"], "logs")
+    return os.path.join(logs, "dashboard.service.log"), os.path.join(logs, "dashboard.service.error.log")
+
+
+def service_pid(config):
+    """The launchd job's pid; 0 when it is loaded but not running; None when it is not loaded."""
+    done = subprocess.run(["/bin/launchctl", "print", service_target(config)], capture_output=True, text=True)
+    if done.returncode != 0:
+        return None
+    found = re.search(r"^\s*pid = (\d+)", done.stdout, re.M)
+    return int(found.group(1)) if found else 0
+
+
+def listener_pid(config):
+    """The process listening on the dashboard's port, or None."""
+    port = urllib.parse.urlsplit(config["dashboard"]["url"]).port or 80
+    done = subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"],
+                          capture_output=True, text=True)
+    pids = [int(word) for word in done.stdout.split() if word.isdigit()]
+    return pids[0] if pids else None
+
+
+def process_field(pid, field):
+    done = subprocess.run(["/bin/ps", "-o", field + "=", "-p", str(pid)], capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def under_service(config, pid):
+    """Whether pid is the launchd job or runs below it."""
+    job = service_pid(config)
+    while job and pid and pid > 1:
+        if pid == job:
+            return True
+        parent = process_field(pid, "ppid")
+        pid = int(parent) if parent.isdigit() else 0
+    return False
+
+
+GATEWAY_LABEL = "ai.hermes.gateway"  # Hermes's own launchd service (`hermes gateway install`)
+
+
+def by_gateway(config):
+    """Whether the dashboard's address is meant to be served by the Hermes gateway (dashboard.served_by)."""
+    return config["dashboard"].get("served_by") == "gateway"
+
+
+def gateway_serves(config, pid=None):
+    """Whether the process listening on the dashboard's port is the Hermes gateway's launchd job or
+    runs below it."""
+    done = subprocess.run(["/bin/launchctl", "print", "gui/%d/%s" % (os.getuid(), GATEWAY_LABEL)],
+                          capture_output=True, text=True)
+    found = re.search(r"^\s*pid = (\d+)", done.stdout, re.M) if done.returncode == 0 else None
+    job, pid = (int(found.group(1)) if found else 0), pid or listener_pid(config)
+    while job and pid and pid > 1:
+        if pid == job:
+            return True
+        parent = process_field(pid, "ppid")
+        pid = int(parent) if parent.isdigit() else 0
+    return False
+
+
+def chats_in_use(config, pid):
+    """Conversations the dashboard process ran a turn in during the last ten minutes (it gives a
+    conversation up after ten idle minutes), from Hermes's own registry."""
+    path = os.path.join(config["dashboard"]["hermes_home"], "runtime", "active_sessions.json")
+    try:
+        with open(path) as handle:
+            registry = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "pid" in node and "session_id" in node:
+                if str(node["pid"]) == str(pid):
+                    found.append(str(node["session_id"]))
+            else:
+                for value in node.values():
+                    walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(registry)
+    return found
+
+
+def service_definition(config):
+    """The LaunchAgent, built the way Hermes builds its own gateway service: started through
+    /usr/bin/osascript so the job keeps macOS's local-network and privacy standing (a Python or shell
+    started by launchd directly is refused LAN connections), with the login shell's PATH."""
+    board = config["dashboard"]
+    hermes = shutil.which("hermes", path=os.path.join(HOME, ".local", "bin") + ":" + os.environ.get("PATH", ""))
+    if not hermes:
+        die("hermes is not on PATH")
+    out_log, error_log = service_logs(config)
+    # Through the login shell, so the dashboard and the commands Hermes runs from it see what
+    # ~/.zshenv and ~/.zprofile export, as they do when the dashboard is started from a terminal tab.
+    shell = "exec /bin/zsh -lc %s >> %s 2>> %s" % (shlex.quote("exec " + shlex.join([hermes] + list(board["args"]))),
+                                                   shlex.quote(out_log), shlex.quote(error_log))
+    javascript = ('ObjC.import("stdlib"); const status=$.system(%s); const signal=status & 127; '
+                  "$.exit(status === -1 ? 1 : signal === 0 ? (status >> 8) & 255 : 128 + signal);" % json.dumps(shell))
+    login = subprocess.run(["/bin/zsh", "-lc", "print -r -- $PATH"], capture_output=True, text=True).stdout.strip()
+    try:  # Hermes's own service knows where its bundled node, pnpm and ripgrep live
+        with open(os.path.join(HOME, "Library", "LaunchAgents", "ai.hermes.gateway.plist"), "rb") as handle:
+            bundled = plistlib.load(handle).get("EnvironmentVariables", {}).get("PATH", "")
+    except (OSError, ValueError):
+        bundled = ""
+    folders = ([os.path.join(HOME, ".local", "bin")] + bundled.split(":")
+               + (login or os.environ.get("PATH", "")).split(":"))
+    environment = {"PATH": ":".join(dict.fromkeys(folder for folder in folders if folder))}
+    for key, field in (("HERMES_HOME", "hermes_home"), ("HERMES_GATEWAY_LOCK_DIR", "lock_dir")):
+        if board.get(field):
+            environment[key] = board[field]
+    return {
+        "Label": board["label"],
+        "ProgramArguments": ["/usr/bin/osascript", "-l", "JavaScript", "-e", javascript],
+        "EnvironmentVariables": environment,
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 30,
+        "ExitTimeOut": 60,
+        "LimitLoadToSessionType": ["Aqua", "Background"],
+        "SoftResourceLimits": {"NumberOfFiles": 4096},
+        "WorkingDirectory": HOME,
+        "StandardOutPath": out_log,
+        "StandardErrorPath": error_log,
+    }
+
+
+def token_line(config):
+    return "%s=file:%s" % (TOKEN_KEY, config["dashboard"]["token_file"])
+
+
+def env_file_state(config):
+    """(path, "ours" | "missing" | "other") for the dashboard token line in Hermes's .env."""
+    path = os.path.join(config["dashboard"]["hermes_home"], ".env")
+    try:
+        with open(path) as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return path, "missing"
+    defined = [line.strip() for line in lines if re.match(r"\s*(export\s+)?%s\s*=" % TOKEN_KEY, line)]
+    if not defined:
+        return path, "missing"
+    return path, "ours" if defined[-1] == token_line(config) else "other"
+
+
+def ensure_token(config):
+    """The token file (made once, readable by this user only) and the line in Hermes's .env that makes
+    every dashboard start accept it, however the dashboard is started."""
+    board = config["dashboard"]
+    if not read_token(config):
+        handle = os.open(board["token_file"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "w") as stream:
+            stream.write(secrets.token_urlsafe(32) + "\n")
+        print("made the dashboard token: %s (readable by you only)" % board["token_file"])
+    os.chmod(board["token_file"], 0o600)
+    path, state = env_file_state(config)
+    if state == "other":
+        die("%s already sets %s to something else, and fleet will not replace it. Point "
+            "dashboard.token_file in %s at that token's file instead." % (path, TOKEN_KEY, CONFIG_PATH))
+    if state == "missing":
+        existed = os.path.exists(path)
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(handle, "a") as stream:
+            stream.write("%s# fleet hermex: the Herdr terminal joins dashboard chats with this token (a path, not a secret)\n%s\n"
+                         % ("\n" if existed else "", token_line(config)))
+        print("added one line to %s: %s" % (path, token_line(config)))
+
+
+def service_plan(config, interrupt):
+    """Whether the dashboard must be (re)started as the service: "keep" or "restart". Checked before
+    anything is changed; stops here when a restart would cut into a chat that is in use."""
+    board, token, listener = config["dashboard"], read_token(config), listener_pid(config)
+    if by_gateway(config):
+        # The gateway serves the address: fleet has no service to run there and must never stop it.
+        served = bool(listener) and gateway_serves(config, listener)
+        if (served and token and env_file_state(config)[1] == "ours"
+                and dashboard_get(config, "/api/sessions?limit=1", token)[0] == 200):
+            return "keep"
+        die("%s is meant to be served by the Hermes gateway (dashboard.served_by in %s), but %s. Nothing was "
+            "changed. Look at `hermes webapp --status` and `hermes gateway status`; `hermes gateway restart` "
+            "restarts it." % (board["url"], CONFIG_PATH,
+                              "nothing listens there" if not listener
+                              else "something else listens there (pid %s)" % listener if not served
+                              else "it does not accept the token"), 4)
+    if listener and gateway_serves(config, listener):
+        die("the Hermes gateway already serves %s. Set dashboard.served_by to gateway in %s. "
+            "Nothing was changed." % (board["url"], CONFIG_PATH), 4)
+    try:
+        with open(service_plist(config), "rb") as handle:
+            current = plistlib.load(handle) == service_definition(config)
+    except (OSError, ValueError):
+        current = False
+    if (listener and under_service(config, listener) and current and token
+            and env_file_state(config)[1] == "ours"
+            and dashboard_get(config, "/api/sessions?limit=1", token)[0] == 200):
+        return "keep"
+    if listener:
+        command = process_field(listener, "command")
+        if "hermes" not in command:
+            die("port %s is held by something that is not Hermes (pid %s: %s). Nothing was changed."
+                % (urllib.parse.urlsplit(board["url"]).port, listener, command[:80]))
+        busy = chats_in_use(config, listener)
+        if busy and not interrupt:
+            die("the running dashboard (pid %s) has %d Hermex/Desktop chat(s) in use: a turn is running there, or "
+                "one ran within the last ten minutes. Restarting the dashboard would interrupt a running turn. "
+                "Nothing was changed. Run this again when those chats are idle, or add --interrupt to restart anyway."
+                % (listener, len(busy)), 5)
+    return "restart"
+
+
+def restart_service(config):
+    """Run the dashboard as the launchd service, replacing a dashboard started any other way."""
+    board, plist, token = config["dashboard"], service_plist(config), read_token(config)
+    listener = listener_pid(config)
+    if by_gateway(config) or (listener and gateway_serves(config, listener)):
+        die("refusing to replace the Hermes gateway with a standalone dashboard.", 4)
+    os.makedirs(os.path.dirname(plist), exist_ok=True)
+    os.makedirs(os.path.dirname(service_logs(config)[0]), exist_ok=True)
+    if service_pid(config) is not None:
+        subprocess.run(["/bin/launchctl", "bootout", service_target(config)], capture_output=True)
+        time.sleep(2)
+    listener = listener_pid(config)
+    if listener:
+        if gateway_serves(config, listener):
+            die("refusing to stop the Hermes gateway.", 4)
+        print("stopping the dashboard that is running now (pid %s)" % listener)
+        os.kill(listener, signal.SIGTERM)
+        deadline = time.time() + 45
+        while listener_pid(config) and time.time() < deadline:
+            time.sleep(1)
+        if listener_pid(config):
+            die("the old dashboard (pid %s) did not stop within 45 s. The service was not started; start the "
+                "dashboard again with `hermes dashboard` or rerun this." % listener)
+    with open(plist, "wb") as handle:
+        plistlib.dump(service_definition(config), handle)
+    done = subprocess.run(["/bin/launchctl", "bootstrap", "gui/%d" % os.getuid(), plist], capture_output=True, text=True)
+    if done.returncode != 0:
+        die("launchctl could not load %s: %s" % (plist, (done.stderr or done.stdout).strip()))
+    print("started the dashboard as the service %s (it starts at login and restarts if it crashes)" % board["label"])
+    deadline = time.time() + 240  # a first start after a Hermes update may rebuild the web UI
+    while time.time() < deadline:
+        time.sleep(2)
+        if dashboard_get(config, "/api/status")[0] == 200:
+            break
+    else:
+        die("the dashboard service did not answer at %s within 4 minutes. Its log: %s"
+            % (board["url"], service_logs(config)[1]))
+    code = dashboard_get(config, "/api/sessions?limit=1", token)[0]
+    if code != 200:
+        die("the dashboard service is up but does not accept the token (HTTP %s). Its log: %s"
+            % (code, service_logs(config)[1]))
+    print("the dashboard answers at %s and accepts the token" % board["url"])
+
+
+def hermex_on(config, args):
+    settings = config["orchestrator"]
+    if not args.yes:
+        print("This will:\n"
+              "  1. make a token for the Hermes dashboard (a second way to sign in to it, in a file only this\n"
+              "     Mac user can read) and add the file's path to Hermes's .env\n"
+              + ("  2. leave the backend alone: the Hermes gateway serves the dashboard's address\n"
+                 "     (dashboard.served_by), so there is no dashboard service to restart\n" if by_gateway(config) else
+                 "  2. stop the dashboard that is running now and run it as a launchd service instead (starts at\n"
+                 "     login, restarts on a crash). Open Hermex chats reconnect by themselves. If one of them is in\n"
+                 "     use, this stops before changing anything, unless you add --interrupt\n") +
+              '  3. reopen the orchestrator terminal "%s" attached to the dashboard, on the conversation named\n'
+              '     "%s", which Hermex and the terminal then share. An existing conversation of that name is\n'
+              "     reused with its history; if there is none, one is made with one short first turn\n"
+              % (settings["terminal"], settings["session"]))
+        if not sys.stdin.isatty():
+            die("add --yes to go ahead (nothing was changed)", 2)
+        if input("Go ahead? [y/N] ").strip().lower() not in ("y", "yes"):
+            die("nothing was changed", 2)
+    plan = service_plan(config, args.interrupt)
+    ensure_token(config)
+    if plan == "restart":
+        restart_service(config)
+    else:
+        print("the Hermes gateway serves %s and accepts the token" % config["dashboard"]["url"]
+              if by_gateway(config) else "the dashboard service is already running and accepts the token")
+    token = read_token(config)
+    # The conversation of the same name that the classic CLI made belongs to the gateway: keep it apart.
+    code, found = dashboard_get(config, "/api/sessions/search?q=" + urllib.parse.quote(settings["session"]), token)
+    for row in (found or {}).get("results", []):
+        if row.get("title") == settings["session"] and row.get("source") == "cli":
+            boss = orchestrator(config, required=False)
+            if boss and running_mode(boss) == "terminal":
+                hc(["kill", settings["terminal"]], check=False)  # it holds that conversation open
+                time.sleep(2)
+            renamed = settings["session"] + "-terminal"
+            subprocess.run(["hermes", "sessions", "rename", row["id"], renamed], capture_output=True, text=True,
+                           env=dict(os.environ, HERMES_HOME=config["dashboard"]["hermes_home"]))
+            print('renamed the terminal-only conversation %s to "%s"' % (row["id"], renamed))
+    settings["mode"] = "shared"
+    settings.pop("session_id", None)
+    save_config(config)
+    cmd_up(config, argparse.Namespace(replace=True))
+
+
+def hermex_off(config, args):
+    settings = config["orchestrator"]
+    settings["mode"] = "terminal"
+    save_config(config)
+    if args.remove_service and by_gateway(config):
+        print("the Hermes gateway serves %s, so there is no fleet dashboard service to remove, and the token "
+              "line stays in Hermes's .env because the gateway reads it." % config["dashboard"]["url"])
+    elif args.remove_service:
+        if service_pid(config) is not None:
+            subprocess.run(["/bin/launchctl", "bootout", service_target(config)], capture_output=True)
+        if os.path.exists(service_plist(config)):
+            os.remove(service_plist(config))
+        path, state = env_file_state(config)
+        if state == "ours":
+            with open(path) as handle:
+                lines = handle.read().splitlines(True)
+            kept = [line for line in lines if line.strip() != token_line(config)
+                    and not line.startswith("# fleet hermex:")]
+            with open(path, "w") as handle:
+                handle.writelines(kept)
+        print("removed the dashboard service and the token line. The dashboard is not running now; "
+              "start it yourself with `hermes dashboard` when you want Hermex.")
+    if orchestrator(config, required=False):
+        cmd_up(config, argparse.Namespace(replace=True))
+    print("terminal mode is set: only the Herdr terminal sends to the orchestrator's conversation; Hermex can "
+          "read it but not send to it.")
+
+
+def hermex_status(config, args):
+    board, settings = config["dashboard"], config["orchestrator"]
+    code, status = dashboard_get(config, "/api/status")
+    token = read_token(config)
+    listener, job = listener_pid(config), service_pid(config)
+    served = bool(listener) and gateway_serves(config, listener)
+    print("mode:        %s (%s)" % (settings.get("mode"), "Hermex and the Herdr terminal share one conversation"
+                                    if settings.get("mode") == "shared" else "only the Herdr terminal can send"))
+    print("dashboard:   %s %s" % (board["url"], "answers, Hermes %s" % (status or {}).get("version") if code == 200
+                                  else "does not answer"))
+    print("  run by:    %s" % ("the Hermes gateway (launchd service %s, pid %s), with durable admission"
+                               % (GATEWAY_LABEL, listener) if served
+                               else "the launchd service %s (pid %s)" % (board["label"], listener)
+                               if listener and under_service(config, listener)
+                               else "something else (pid %s), not the service" % listener if listener
+                               else "nothing is listening"))
+    print("  service:   %s" % ("retired, the gateway serves this address (dashboard.served_by)" if by_gateway(config)
+                               else "not installed" if job is None
+                               else "installed, " + ("running" if job else "not running")))
+    if by_gateway(config) != served:
+        print("  warning:   dashboard.served_by is \"%s\" in %s, but the address is %sserved by the Hermes gateway"
+              % (board.get("served_by"), CONFIG_PATH, "" if served else "not "))
+    accepted = bool(token) and code == 200 and dashboard_get(config, "/api/sessions?limit=1", token)[0] == 200
+    print("  token:     %s" % ("accepted" if accepted else "made, but this dashboard does not accept it" if token
+                               else "not made yet"))
+    if accepted:
+        found = shared_session(config, token)
+        print('conversation: "%s" %s' % (settings["session"], "(%s)" % found if found else "does not exist yet"))
+    boss = orchestrator(config, required=False)
+    if boss:
+        word, detail = status_word(boss)
+        print("terminal:    %s (%s) Hermes %s, running in %s mode" % (settings["terminal"], boss["address"], word,
+                                                                      running_mode(boss)))
+    else:
+        print("terminal:    not running (fleet up)")
+    try:
+        with open(os.path.join(board["hermes_home"], "config.yaml")) as handle:
+            public = re.search(r"^\s+public_url:\s*(\S+)", handle.read(), re.M)
+    except OSError:
+        public = None
+    if public:
+        print("Hermex server address: %s" % public.group(1).strip("\"'"))
+    if settings.get("mode") != "shared" or not accepted:
+        print("\nTo let Hermex steer the Hermes in the Herdr terminal: fleet hermex on")
+
+
+def cmd_hermex(config, args):
+    {"on": hermex_on, "off": hermex_off, "status": hermex_status}[args.action](config, args)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="fleet", description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
+
+    up = sub.add_parser("up", help="start the orchestrator (Hermes in the hc terminal) if it is not running")
+    up.add_argument("--replace", action="store_true",
+                    help="replace the terminal when Hermes is not the program in it, or runs in the other mode")
+    hermex = sub.add_parser("hermex", help="share the orchestrator's conversation with the Hermex phone app",
+                            description="on: run the Hermes dashboard as a service that accepts a token, and reopen "
+                            "the orchestrator terminal attached to it, so Hermex and the Herdr terminal are two "
+                            "views of one conversation. off: back to the classic CLI in the terminal. status: what "
+                            "is running and how.")
+    hermex.add_argument("action", choices=["on", "off", "status"])
+    hermex.add_argument("--yes", action="store_true", help="on: do it without asking")
+    hermex.add_argument("--interrupt", action="store_true",
+                        help="on: restart the dashboard even if a Hermex chat ran a turn in the last ten minutes")
+    hermex.add_argument("--remove-service", action="store_true",
+                        help="off: also remove the dashboard service and the token line (the dashboard stops)")
+    sub.add_parser("hermes", help="open Hermes in this Herdr pane: listed in Herdr and in the Herdr app, steerable "
+                   "from Hermex; arguments after it go to hermes (for example --resume <id>)")
+    here = sub.add_parser("here", help="open claude or codex in this Herdr pane: listed in Herdr and in the Herdr "
+                          "app; arguments after the agent go to it")
+    here.add_argument("agent", help="claude, codex, or another agent configured for this machine")
+    space = sub.add_parser("workspace", help="open a new Herdr workspace with its own Hermes in it",
+                           description="Opens a workspace in Herdr (the terminal workspace manager) with Hermes "
+                           "running in its first tab, in the form Herdr lists as an agent and Hermex can steer. "
+                           "Workers that Hermes starts with `fleet spawn` get their tabs in that workspace.")
+    space.add_argument("name", help="the workspace's label in Herdr, also the conversation's title in Hermex")
+    space.add_argument("--cwd", metavar="FOLDER", help="folder on this Mac that Hermes works in "
+                       "(default: ~/workspaces/<name>, made with a short AGENTS.md if it does not exist)")
+    space.add_argument("--no-focus", action="store_true", help="open it without switching Herdr to it")
+    sub.add_parser("pane", help="run this Herdr pane's shell in herdr-core, so the Herdr app shows the tab too "
+                   "(called by the shell's startup file)")
+    view = sub.add_parser("view", help="stay attached to one terminal (what the tabs fleet opens run)")
+    view.add_argument("address")
+    view.add_argument("--own", action="store_true", help="end the terminal's program when this tab closes")
+    sub.add_parser("status", help="orchestrator, machines and workers at a glance")
+    sub.add_parser("machines", help="machines workers can run on")
+
+    spawn = sub.add_parser("spawn", help="start a worker agent on a machine, as a sub-agent of the orchestrator")
+    spawn.add_argument("machine", help="a machine from `fleet machines`, or local")
+    spawn.add_argument("agent", help="claude, codex, or another agent configured for that machine")
+    spawn.add_argument("task", nargs="?", help="the worker's first message: its whole assignment")
+    spawn.add_argument("--task-file", metavar="FILE", help="read the assignment from a file (- for stdin): "
+                       "use it for long or multi-line assignments")
+    spawn.add_argument("--name", help="worker name, 1-32 of a-z 0-9 - _ (default: agent-machine-time)")
+    spawn.add_argument("--cwd", help="folder on that machine to work in (default: its home)")
+    spawn.add_argument("--agent-arg", action="append", metavar="ARG", help="extra argument for the agent (repeatable)")
+    spawn.add_argument("--quiet", action="store_true", help="hc types no notes about it into the orchestrator")
+    spawn.add_argument("--workspace", metavar="NAME", help="Herdr workspace whose Hermes starts this worker "
+                       "(default: the workspace recorded for the folder this runs in, else the orchestrator's)")
+    spawn.add_argument("--settle", type=float, default=6.0, help=argparse.SUPPRESS)
+
+    ls = sub.add_parser("ls", help="workers and their status")
+    ls.add_argument("--json", action="store_true")
+
+    read = sub.add_parser("read", help="a worker's screen (and history with --lines)")
+    read.add_argument("worker")
+    read.add_argument("--lines", type=int, default=60, help="history lines above the screen (default 60)")
+
+    send = sub.add_parser("send", help="type a message to a worker and press Enter")
+    send.add_argument("worker")
+    send.add_argument("text")
+    send.add_argument("--wait", action="store_true", help="then wait for the turn it starts")
+    send.add_argument("--force", action="store_true", help="type even if it is blocked (only when the user said so)")
+    send.add_argument("--timeout", type=int, default=150)
+
+    keys = sub.add_parser("keys", help="press keys in a worker: enter, esc, up, down, ctrl+c ...")
+    keys.add_argument("worker")
+    keys.add_argument("keys", nargs="+")
+
+    wait = sub.add_parser("wait", help="wait for news: any (next worker to need attention), all, or one worker")
+    wait.add_argument("what", nargs="?", default="any")
+    wait.add_argument("--timeout", type=int, default=150, help="seconds before it checks in (default 150)")
+
+    interrupt = sub.add_parser("interrupt", help="stop a worker's current turn (not the worker)")
+    interrupt.add_argument("worker")
+    kill = sub.add_parser("kill", help="end a worker and remove it")
+    kill.add_argument("worker")
+
+    layout = sub.add_parser("layout", help="mirror Fleet tab groups from Herdr TUI to herdr-app")
+    layout_sub = layout.add_subparsers(dest="layout_command", required=True)
+    sync = layout_sub.add_parser("sync")
+    sync.add_argument("--workspace", required=True)
+    mode = sync.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="preview only (default)")
+    mode.add_argument("--apply", action="store_true", help="write the shared app layout")
+    watch = layout_sub.add_parser("watch", help="automatically sync both ways")
+    watch.add_argument("--workspace", required=True)
+    watch.add_argument("--once", action="store_true", help="inspect without writing")
+    watch.add_argument("--seed-tui", action="store_true", help="record TUI as the last agreed layout, without moving panes")
+
+    args, extra = parser.parse_known_args()
+    if not args.command:
+        parser.print_help()
+        return
+    args.more = extra if args.command in ("hermes", "here") else []
+    if extra and args.command not in ("hermes", "here"):
+        # argparse cannot take a positional after an option that followed other positionals:
+        # `fleet spawn mbp claude --name x "task"` leaves the task here.
+        if args.command == "spawn" and args.task is None and len(extra) == 1 and not extra[0].startswith("--"):
+            args.task = extra[0]
+        else:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+    if args.command == "spawn":
+        if args.task_file:
+            if args.task is not None:
+                parser.error("give the assignment either as text or with --task-file, not both")
+            try:
+                args.task = (sys.stdin.read() if args.task_file == "-" else open(args.task_file).read()).strip()
+            except OSError as error:
+                die("cannot read the assignment: %s" % error)
+        if args.task is not None and not args.task.strip():
+            parser.error("the assignment is empty")
+    config = load_config()
+    {"up": cmd_up, "hermex": cmd_hermex, "hermes": cmd_hermes, "here": cmd_here, "workspace": cmd_workspace, "view": cmd_view, "pane": cmd_pane,
+     "status": cmd_status, "machines": cmd_machines, "spawn": cmd_spawn,
+     "ls": cmd_ls, "read": cmd_read, "send": cmd_send, "keys": cmd_keys, "wait": cmd_wait,
+     "interrupt": cmd_interrupt, "kill": cmd_kill, "layout": cmd_layout}[args.command](config, args)
+
+
+def layout_json(argv):
+    result = subprocess.run(argv, check=True, capture_output=True, text=True, timeout=12)
+    return json.loads(result.stdout)
+
+
+def layout_rpc(method, **params):
+    request = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params))
+    result = subprocess.run(["hc", "connect", "--json"], input=request + "\n", check=True,
+                            capture_output=True, text=True, timeout=12)
+    reply = json.loads(result.stdout.splitlines()[0])
+    if "error" in reply:
+        error = reply["error"]
+        raise ValueError("%s: %s (rerun dry-run if the layout changed)" % (method, error["message"]))
+    return reply["result"]
+
+
+def fleet_view(argv):
+    """Extract the exact worker address from a Fleet viewer, not its caption."""
+    for i, arg in enumerate(argv[:-1]):
+        if os.path.basename(arg) == "fleet" and argv[i + 1] == "view":
+            args = argv[i + 2:]
+            if args[:1] == ["--own"]:
+                args = args[1:]
+            if len(args) == 1:
+                return args[0]
+    return None
+
+
+def layout_leaves(node):
+    if node.get("floating"):
+        raise ValueError("the app tab contains floating panes; refusing to rearrange it")
+    if node.get("type") == "block":
+        return [node]
+    if node.get("type") not in ("row", "column", "stack") or not isinstance(node.get("children"), list):
+        raise ValueError("unrecognized app pane tree")
+    return [leaf for child in node["children"] for leaf in layout_leaves(child)]
+
+
+def tui_geometry(layout, pane_addresses):
+    """Decode the TUI's binary split paths and its depth-first pane order."""
+    if layout.get("zoomed"):
+        raise ValueError("unzoom the TUI tab before syncing its geometry")
+    splits = {}
+    for split in layout["splits"]:
+        match = re.fullmatch(r"split_\d+_(root|[01]+)", split["id"])
+        if not match:
+            raise ValueError("unrecognized TUI split path")
+        path = "" if match[1] == "root" else match[1]
+        ratio = split["ratio"]
+        if path in splits or not 0 < ratio < 1 or split["direction"] not in ("right", "down"):
+            raise ValueError("invalid TUI split")
+        splits[path] = ("row" if split["direction"] == "right" else "column", round(ratio, 5))
+    leaves = iter(layout["panes"])
+
+    def build(path):
+        if path not in splits:
+            pane = next(leaves, None)
+            if pane is None or pane["pane_id"] not in pane_addresses:
+                raise ValueError("TUI tab contains unmatched panes")
+            return pane_addresses[pane["pane_id"]], pane["rect"]
+        axis, ratio = splits.pop(path)
+        left, a = build(path + "0")
+        right, b = build(path + "1")
+        position, extent = ("x", "width") if axis == "row" else ("y", "height")
+        cross, span = ("y", "height") if axis == "row" else ("x", "width")
+        if a[cross] != b[cross] or a[span] != b[span] or not 0 <= b[position] - a[position] - a[extent] <= 1:
+            raise ValueError("TUI split paths disagree with pane positions")
+        return (axis, ratio, left, right), dict(a, **{extent: b[position] + b[extent] - a[position]})
+
+    tree, _ = build("")
+    if splits or next(leaves, None) is not None:
+        raise ValueError("incomplete TUI split tree")
+    return tree
+
+
+def regroup_tabs(space, groups, geometry=None):
+    """Rearrange Fleet terminals only; preserve the nodes and wholly unrelated tabs."""
+    wanted = {address for _, members in groups for address in members}
+    owned, untouched, nodes = [], [], {}
+    for tab in space["tabs"]:
+        leaves = layout_leaves(tab["root"])
+        addresses = [leaf.get("content", {}).get("terminal") for leaf in leaves]
+        if not wanted.intersection(addresses):
+            untouched.append(tab)
+            continue
+        if set(addresses) - wanted or len(set(addresses)) != len(addresses) or set(addresses) & nodes.keys():
+            raise ValueError("an app tab mixes Fleet and unrelated or duplicate panes; nothing changed")
+        nodes.update(zip(addresses, leaves))
+        owned.append((tab, addresses))
+    tabs = []
+    for title, members in groups:
+        # Reuse the target tab whenever possible, including its already matching split tree.
+        match = next(((tab, addresses) for tab, addresses in owned if addresses and addresses[0] == members[0]), None)
+        if geometry is None and match and match[1] == members:
+            tabs.append(dict(match[0], name=title))
+            continue
+        tab_id = match[0]["id"] if match else "tb" + uuid.uuid5(uuid.NAMESPACE_URL, space["id"] + "/" + members[0]).hex
+        def leaf(address):
+            return dict(nodes.get(address) or {"id": "p" + uuid.uuid5(uuid.NAMESPACE_URL, tab_id + "/" + address).hex,
+                                               "type": "block", "content": {"terminal": address}})
+
+        def render(tree, path=""):
+            if isinstance(tree, str):
+                return leaf(tree)
+            axis, ratio, left, right = tree
+            children = [dict(render(left, path + "0"), size={"weight": ratio}),
+                        dict(render(right, path + "1"), size={"weight": round(1 - ratio, 7)})]
+            node_id = tab_id if not path else "p" + uuid.uuid5(uuid.NAMESPACE_URL, tab_id + "/split/" + path).hex
+            return dict(id=node_id, type=axis, children=children)
+
+        tree = geometry[len(tabs)] if geometry is not None else None
+        root = render(tree) if tree is not None and not isinstance(tree, str) else dict(
+            id=tab_id, type="row", children=[dict(leaf(address), size={"weight": 1.0}) for address in members])
+        tabs.append(dict(match[0] if match else {}, id=tab_id, name=title, root=root))
+    return dict(space, tabs=tabs + untouched)
+
+
+def layout_snapshot(name):
+    try:
+        doc = layout_rpc("doc.get", name="herdr-app")
+        value = doc["value"]
+        workspace = [w for w in layout_json(["herdr", "workspace", "list"])["result"]["workspaces"]
+                     if w["label"] == name]
+        app = [s for s in layout_json(["herdr-app", "ls"])["spaces"]
+               if s["name"] == name and not s.get("machine")]
+        if len(workspace) != 1 or len(app) != 1:
+            raise ValueError("expected one matching workspace and one local app space")
+        spaces = [s for s in value["spaces"] if s["id"] == app[0]["id"]]
+        if len(spaces) != 1:
+            raise ValueError("app space not found in the shared document")
+        space = spaces[0]
+        wid = workspace[0]["workspace_id"]
+        tabs = [t for t in layout_json(["herdr", "tab", "list"])["result"]["tabs"] if t["workspace_id"] == wid]
+        panes = layout_json(["herdr", "pane", "list", "--workspace", wid])["result"]["panes"]
+        app_views = {}
+        for tab in app[0]["tabs"]:
+            for entry in tab["terminals"]:
+                address = entry["terminal"]
+                live = layout_json(["hc", "get", address])
+                labels = live.get("labels") or {}
+                if live["state"] != "live" or labels.get("herdr.space") != space["id"]:
+                    continue
+                source = fleet_view(live.get("argv") or []) if labels.get("fleet") == "view" else address
+                if source:
+                    app_views.setdefault(source, []).append(address)
+        groups, pane_ids, tab_ids = [], {}, []
+        for tab in sorted(tabs, key=lambda t: t["number"]):
+            members = []
+            for pane in panes:
+                if pane["tab_id"] != tab["tab_id"]:
+                    continue
+                info = layout_json(["herdr", "pane", "process-info", "--pane", pane["pane_id"]])["result"]["process_info"]
+                sources = {source for p in info["foreground_processes"] if (source := fleet_view(p["argv"]))}
+                if not sources:  # not a Fleet pane
+                    continue
+                if len(sources) != 1 or len(app_views.get(next(iter(sources)), [])) != 1:
+                    raise ValueError("could not uniquely map Fleet pane %s to an app terminal" % pane["pane_id"])
+                members.extend(app_views[next(iter(sources))])
+                pane_ids[members[-1]] = pane["pane_id"]
+            if members:
+                groups.append((tab["label"], members))
+                tab_ids.append(tab["tab_id"])
+        addresses = [address for _, members in groups for address in members]
+        if not addresses or len(set(addresses)) != len(addresses):
+            raise ValueError("no unique Fleet pane layout found")
+        return doc, space, groups, pane_ids, tab_ids, wid, len(panes) == len(addresses)
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, IndexError) as error:
+        raise ValueError(str(error)) from error
+
+
+def cmd_layout(config, args):
+    try:
+        if args.layout_command == "watch":
+            if args.once and args.seed_tui:
+                raise ValueError("choose only one of --once and --seed-tui")
+            layout_watch(args.workspace, args.once, args.seed_tui)
+            return
+        doc, space, groups, _, geometry, *_ = layout_state(args.workspace)
+        target = regroup_tabs(space, groups, geometry)
+        print("%s — %s" % (args.workspace, "apply" if args.apply else "dry-run"))
+        for (title, members), tree in zip(groups, geometry):
+            print("  %s: %s" % (title, ", ".join(members)))
+            if not isinstance(tree, str):
+                print("    %s" % (tree,))
+        if target == space:
+            print("Already in sync.")
+        elif args.apply:
+            write_app_layout(doc, target)
+            print("Shared app layout updated and verified; no terminals restarted.")
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, IndexError) as error:
+        die("layout sync: %s" % error)
+
+
+def layout_state(name):
+    doc, space, groups, pane_ids, tab_ids, wid, complete = layout_snapshot(name)
+    layouts = layout_json(["herdr", "api", "snapshot"])["result"]["snapshot"]["layouts"]
+    by_tab = {layout["tab_id"]: layout for layout in layouts}
+    geometry = [tui_geometry(by_tab[tab_id], {pane: addr for addr, pane in pane_ids.items() if addr in members})
+                for tab_id, (_, members) in zip(tab_ids, groups)]
+    return doc, space, groups, pane_ids, geometry, wid, complete
+
+
+def write_app_layout(doc, target):
+    value = doc["value"]
+    updated = dict(value, spaces=[target if s["id"] == target["id"] else s for s in value["spaces"]])
+    layout_rpc("doc.set", name="herdr-app", version=doc["version"], value=updated)
+    if layout_rpc("doc.get", name="herdr-app")["value"] != updated:
+        raise ValueError("the shared document changed after the write; inspect both layouts")
+
+
+def app_geometry(node):
+    if node.get("floating"):
+        raise ValueError("floating app panes cannot be mirrored")
+    axis = node.get("type")
+    if axis == "block":
+        return node["content"]["terminal"]
+    if axis not in ("row", "column") or not node.get("children"):
+        raise ValueError("unsupported app pane layout")
+    children = node["children"]
+    if len(children) == 1:
+        return app_geometry(children[0])
+    weights = [(child.get("size") or {"weight": 1}).get("weight") for child in children]
+    if any(not isinstance(w, (int, float)) or not w > 0 for w in weights):
+        raise ValueError("fixed-size app panes cannot be mirrored")
+
+    def fold(index):
+        first = app_geometry(children[index])
+        if index == len(children) - 1:
+            return first
+        ratio = round(weights[index] / sum(weights[index:]), 5)
+        if not 0.05 <= ratio <= 0.95:
+            raise ValueError("app pane ratio outside the supported range")
+        return [axis, ratio, first, fold(index + 1)]
+
+    return fold(0)
+
+
+def layout_choice(tui, app, baseline):
+    if tui == app:
+        return "aligned"
+    if baseline is None or (tui != baseline and app != baseline):
+        return "conflict"
+    return "app to TUI" if tui == baseline else "TUI to app"
+
+
+def apply_tui_layout(wid, pane_ids, desired, guard=lambda: None, herdr=("herdr",)):
+    """Rebuild split trees by moving live panes; never close a terminal."""
+    def anchor(tree):
+        return tree if isinstance(tree, str) else anchor(tree[2])
+
+    def split(tab_id, tree):
+        if isinstance(tree, str):
+            return
+        axis, ratio, left, right = tree
+        move(["pane", "move", pane_ids[anchor(right)], "--tab", tab_id,
+                     "--target-pane", pane_ids[anchor(left)], "--split", "right" if axis == "row" else "down",
+                     "--ratio", str(ratio), "--no-focus"])
+        split(tab_id, left)
+        split(tab_id, right)
+
+    def move(args):
+        guard()
+        result = layout_json([*herdr, *args])["result"]["move_result"]
+        if not result["changed"]:
+            raise ValueError("TUI refused a pane move: %s" % result.get("reason"))
+        return result
+
+    for title, tree in desired:
+        moved = move(["pane", "move", pane_ids[anchor(tree)], "--new-tab", "--workspace", wid,
+                      "--label", title, "--no-focus"])
+        split(moved["pane"]["tab_id"], tree)
+
+
+def watch_snapshot(name):
+    doc, space, groups, pane_ids, geometry, wid, complete = layout_state(name)
+    if not complete:
+        raise ValueError("TUI workspace contains non-Fleet panes")
+    addresses = [node["content"]["terminal"] for tab in space["tabs"] for node in layout_leaves(tab["root"])]
+    if sorted(addresses) != sorted(pane_ids):
+        raise ValueError("pane inventories differ; waiting without creating or removing terminals")
+    tui = json.loads(json.dumps([[title, tree] for (title, _), tree in zip(groups, geometry)]))
+    app = [[tab["name"], app_geometry(tab["root"])] for tab in space["tabs"]]
+    if any(not title for title, _ in app):
+        raise ValueError("app tabs must have explicit names for automatic sync")
+    return tui, app, doc, space, groups, pane_ids, geometry, wid
+
+
+def layout_watch(name, once, seed_tui=False):
+    path = os.path.join(os.path.dirname(CONFIG_PATH), "layout-" + uuid.uuid5(uuid.NAMESPACE_URL, name).hex + ".json")
+    if not once:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("a layout watcher is already running") from None
+            return layout_watch_loop(name, once, path, seed_tui)
+    return layout_watch_loop(name, once, path, seed_tui)
+
+
+def layout_watch_loop(name, once, path, seed_tui):
+    baseline = None
+    if os.path.exists(path):
+        with open(path) as handle:
+            baseline = json.load(handle)
+
+    def save(state):
+        with open(path + ".tmp", "w") as handle:
+            json.dump(state, handle)
+        os.replace(path + ".tmp", path)
+
+    if seed_tui:
+        if os.path.exists(path):
+            raise ValueError("a baseline already exists; not overwriting it")
+        save(watch_snapshot(name)[0])
+        print("%s: recorded TUI baseline; no panes moved" % name)
+        return
+
+    def report(message):
+        nonlocal last_message
+        if message != last_message:
+            print("%s: %s" % (name, message), flush=True)
+            last_message = message
+
+    last_message, previous = None, None
+    while True:
+        try:
+            tui, app, doc, space, groups, pane_ids, geometry, wid = watch_snapshot(name)
+            choice = layout_choice(tui, app, baseline)
+            if once:
+                report(choice)
+                return
+            if choice == "aligned":
+                if baseline != tui:
+                    save(tui)
+                    baseline = tui
+                report("aligned; watching")
+            elif choice == "conflict":
+                report("conflict; no writes. Align both views or explicitly use layout sync --apply to keep TUI.")
+            elif previous == (tui, app):
+                # A fresh read reduces the race window. The app write also uses CAS.
+                fresh = watch_snapshot(name)
+                if fresh[:2] != (tui, app):
+                    previous = None
+                    continue
+                if choice == "TUI to app":
+                    write_app_layout(fresh[2], regroup_tabs(fresh[3], fresh[4], fresh[6]))
+                else:
+                    # Persist a conflict boundary before the non-atomic series of TUI moves.
+                    save(None)
+                    baseline = None
+                    def guard():
+                        if layout_rpc("doc.get", name="herdr-app")["version"] != fresh[2]["version"]:
+                            raise ValueError("app layout edited during TUI transfer; inspect both layouts")
+
+                    apply_tui_layout(fresh[7], fresh[5], app, guard)
+                    result = watch_snapshot(name)
+                    if result[0] != app or result[1] != app:
+                        raise ValueError("TUI transfer did not converge; no further writes until both views agree")
+                    save(app)
+                    baseline = app
+                report("applied " + choice + "; waiting for readback")
+                previous = None
+                time.sleep(5)
+                continue
+            previous = (tui, app)
+        except (ValueError, KeyError, TypeError, IndexError, OSError, subprocess.SubprocessError) as error:
+            if once:
+                raise ValueError(str(error)) from error
+            report("paused: %s" % error)
+            previous = None
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
