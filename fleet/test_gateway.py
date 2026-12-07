@@ -107,19 +107,28 @@ class LayoutTests(unittest.TestCase):
             fleet.tui_geometry(dict(layout, zoomed=True), {})
 
     def test_three_way_sync_decision(self):
-        self.assertEqual(fleet.layout_choice('a', 'a', None), 'aligned')
-        self.assertEqual(fleet.layout_choice('a', 'b', None), 'conflict')
-        self.assertEqual(fleet.layout_choice('a', 'b', 'a'), 'app to TUI')
-        self.assertEqual(fleet.layout_choice('a', 'b', 'b'), 'TUI to app')
-        self.assertEqual(fleet.layout_choice('a', 'b', 'c'), 'conflict')
+        a, b, c = [[['name ' + key, 't1']] for key in 'abc']
+        self.assertEqual(fleet.layout_choice(a, a, None), 'aligned')
+        self.assertEqual(fleet.layout_choice(a, b, None), 'conflict')
+        self.assertEqual(fleet.layout_choice(a, b, a), 'app to TUI')
+        self.assertEqual(fleet.layout_choice(a, b, b), 'TUI to app')
+        self.assertEqual(fleet.layout_choice(a, b, c), 'conflict')
+
+    def test_numbered_viewers_follow_tui_only_if_existing_app_layout_is_unchanged(self):
+        baseline = [['Build', 't1']]
+        tui = [['Build', 't1'], ['Mac Platform Work', 't2']]
+        self.assertEqual(fleet.layout_choice(tui, [['Build', 't1'], ['', 't2']], baseline), 'TUI to app')
+        self.assertEqual(fleet.layout_choice(tui, [['Edited', 't1'], ['', 't2']], baseline), 'conflict')
+        self.assertEqual(fleet.layout_choice(tui, [['Build', 't1'], ['', 't2']], None), 'conflict')
 
     def test_watcher_does_not_replay_app_state_over_an_immediate_tui_undo(self):
         from tempfile import TemporaryDirectory
-        first = ('new', 'old', {}, {}, [], {}, [], 'w1')
-        undo = ('old', 'new', {}, {}, [], {}, [], 'w1')
+        old, new = [['old', 't1']], [['new', 't1']]
+        first = (new, old, {}, {}, [], {}, [], 'w1')
+        undo = (old, new, {}, {}, [], {}, [], 'w1')
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'baseline.json'
-            path.write_text(json.dumps('old'))
+            path.write_text(json.dumps(old))
             with patch.object(fleet, 'watch_snapshot', side_effect=[first] * 3 + [undo] * 3 + [KeyboardInterrupt]), \
                     patch.object(fleet, 'regroup_tabs'), patch.object(fleet, 'write_app_layout') as write, \
                     patch.object(fleet, 'apply_tui_layout') as reverse, patch.object(fleet.time, 'sleep'):
@@ -127,7 +136,7 @@ class LayoutTests(unittest.TestCase):
                     fleet.layout_watch_loop('test', False, str(path), False)
             self.assertEqual(write.call_count, 2)
             reverse.assert_not_called()
-            self.assertEqual(json.loads(path.read_text()), 'old')
+            self.assertEqual(json.loads(path.read_text()), old)
 
     def test_transfer_removes_only_the_adopted_tab(self):
         viewer = self.tab('viewer', 't2')

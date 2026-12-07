@@ -2073,6 +2073,19 @@ def app_geometry(node):
 def layout_choice(tui, app, baseline):
     if tui == app:
         return "aligned"
+    # The app gives new Fleet viewers unnamed singleton tabs. Their arrival
+    # is not a competing layout edit if all previously synced tabs match.
+    if any(not title for title, _ in app):
+        retained = [[title, tree] for title, tree in app if title]
+        pending = [tree for title, tree in app if not title]
+
+        def terminals(tree):
+            return {tree} if isinstance(tree, str) else terminals(tree[2]) | terminals(tree[3])
+
+        old = set().union(*(terminals(tree) for _, tree in (baseline or [])))
+        if retained == baseline and all(isinstance(tree, str) and tree not in old for tree in pending):
+            return "TUI to app"
+        return "conflict"
     if baseline is None or (tui != baseline and app != baseline):
         return "conflict"
     return "app to TUI" if tui == baseline else "TUI to app"
@@ -2115,8 +2128,8 @@ def watch_snapshot(name):
         raise ValueError("pane inventories differ; waiting without creating or removing terminals")
     tui = json.loads(json.dumps([[title, tree] for (title, _), tree in zip(groups, geometry)]))
     app = [[tab["name"], app_geometry(tab["root"])] for tab in space["tabs"]]
-    if any(not title for title, _ in app):
-        raise ValueError("app tabs must have explicit names for automatic sync")
+    if any(not title and not isinstance(tree, str) for title, tree in app):
+        raise ValueError("unnamed app tabs with multiple panes require explicit reconciliation")
     return tui, app, doc, space, groups, pane_ids, geometry, wid
 
 
